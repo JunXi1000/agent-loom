@@ -11,7 +11,7 @@ export default function Menu({ menu, onClose }) {
   const [renaming, setRenaming] = useState(!!menu.startRename);
   const [value, setValue] = useState(menu.name || '');
 
-  // 贴边时朝内翻，别跑到屏幕外
+  // 贴边时朝内翻，别跑到屏幕外；换端口等动作换了内容，高度会变，也要重算
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -20,7 +20,7 @@ export default function Menu({ menu, onClose }) {
       x: Math.max(8, Math.min(menu.x, window.innerWidth - r.width - 8)),
       y: Math.max(8, Math.min(menu.y, window.innerHeight - r.height - 8))
     });
-  }, [menu.x, menu.y, renaming]);
+  }, [menu, renaming]);
 
   useEffect(() => {
     const down = (e) => {
@@ -82,7 +82,11 @@ export default function Menu({ menu, onClose }) {
                 {it.title && <div className="menu-title">{it.title}</div>}
                 <div className="menu-chips">
                   {it.chips.map((c) => (
-                    <button key={c.label} className="menu-chip" onClick={() => pick(c)}>
+                    <button
+                      key={c.label}
+                      className={`menu-chip${c.active ? ' on' : ''}`}
+                      onClick={() => (c.keep ? c.onClick?.() : pick(c))}
+                    >
                       {c.label}
                     </button>
                   ))}

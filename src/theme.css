@@ -679,3 +679,48 @@ button.primary:hover { background: #fff; color: #000; }
   outline: none;
 }
 .menu-hint { padding: 5px 2px 1px; font-size: 9.5px; color: var(--dim2); }
+
+/* ------------------------------------------------------------ 连线交互 */
+
+/* 端口本身 10px，手指和鼠标都嫌小。热区放到 26px，看得见的部分不变。 */
+.ph::after {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  border-radius: 6px;
+}
+
+/* 拖动连接线时：能接的点亮，接不了的压暗——连不上是因为类型，不是手抖 */
+.react-flow__node.lk-ok {
+  outline: 1px dashed rgba(78, 211, 192, 0.5);
+  outline-offset: 3px;
+  border-radius: 13px;
+}
+.react-flow__node.lk-hit {
+  outline: 2px solid rgba(78, 211, 192, 0.95);
+  outline-offset: 3px;
+  border-radius: 13px;
+  box-shadow: 0 0 0 7px rgba(78, 211, 192, 0.1);
+}
+.react-flow__node.lk-self {
+  outline: 1px solid rgba(255, 255, 255, 0.16);
+  outline-offset: 3px;
+  border-radius: 13px;
+}
+.react-flow__node.lk-no {
+  opacity: 0.34;
+}
+
+/* 菜单项多起来时（连接到…）自己滚，不撑破屏幕 */
+.menu {
+  max-height: min(72vh, 580px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.menu::-webkit-scrollbar { width: 7px; }
+.menu::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 4px; }
+.menu-chip.on {
+  color: var(--text);
+  border-color: rgba(106, 166, 255, 0.55);
+  background: rgba(106, 166, 255, 0.12);
+}

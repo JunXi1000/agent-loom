@@ -5,8 +5,8 @@
       "id": "n_entry",
       "type": "entry",
       "position": {
-        "x": 0,
-        "y": 210
+        "x": -22,
+        "y": 193
       },
       "data": {
         "name": "目标输入",
@@ -17,8 +17,8 @@
       "id": "n_orch",
       "type": "coordinator",
       "position": {
-        "x": 300,
-        "y": 196
+        "x": 301,
+        "y": 188
       },
       "data": {
         "name": "总控",
@@ -118,8 +118,8 @@
       "id": "n_browser",
       "type": "browser",
       "position": {
-        "x": 565.1385189702609,
-        "y": 586.6542355367714
+        "x": 565,
+        "y": 587
       },
       "width": 460,
       "height": 320,
@@ -163,18 +163,25 @@
       }
     },
     {
-      "id": "n_9q4c9ax",
-      "type": "browser",
+      "id": "n_d9z286i",
+      "type": "cli",
       "position": {
-        "x": 1576,
-        "y": 273
+        "x": 1660,
+        "y": 40
       },
-      "width": 460,
-      "height": 320,
+      "width": 560,
+      "height": 360,
       "data": {
-        "name": "前端页面",
-        "role": "预览 · 真渲染",
-        "url": "http://127.0.0.1:7792/demo/"
+        "name": "Claude Code",
+        "role": "claude -p · 一次性调用",
+        "command": "claude -p \"{{prompt}}\"",
+        "cwd": ".",
+        "prompt": "",
+        "timeout": 180,
+        "tools": [
+          "shell",
+          "write"
+        ]
       }
     }
   ],
@@ -184,13 +191,6 @@
       "source": "n_entry",
       "sourceHandle": "prompt",
       "target": "n_orch",
-      "targetHandle": "prompt"
-    },
-    {
-      "id": "e2",
-      "source": "n_orch",
-      "sourceHandle": "task1",
-      "target": "n_wb",
       "targetHandle": "prompt"
     },
     {
@@ -255,6 +255,17 @@
       "sourceHandle": "artifact",
       "target": "n_health",
       "targetHandle": "artifact3"
+    },
+    {
+      "id": "e9x07fb5",
+      "source": "n_orch",
+      "sourceHandle": "task1",
+      "target": "n_wb",
+      "targetHandle": "prompt",
+      "type": "text",
+      "fromHandle": "task1",
+      "replaced": false,
+      "score": 0
     }
   ]
 }

@@ -21,6 +21,7 @@ import Inspector from './panels/Inspector.jsx';
 import RunLog from './panels/RunLog.jsx';
 import Menu from './panels/Menu.jsx';
 import { PORTS, PORT_TYPES, checkConnection } from './lib/ports.js';
+import { pairsBetween, canLand, bestPair, inPorts, outPorts } from './lib/link.js';
 
 const ALL_NODE_TYPES = { ...nodeTypes, browser: BrowserNode, db: DbNode, api: ApiNode, cli: CliNode };
 
@@ -83,6 +84,8 @@ function Flow() {
   const [toast, setToast] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [menu, setMenu] = useState(null);
+  const [linking, setLinking] = useState(null); // 正在拖线：{ nodeId, id, type }
+  const hoverRef = useRef(null);
 
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
@@ -269,12 +272,12 @@ function Flow() {
     });
   }, []);
 
-  const onConnect = useCallback(
-    async (conn) => {
+  const connect = useCallback(
+    async (conn, opts = {}) => {
       const verdict = checkConnection(nodesRef.current, conn);
       if (!verdict.ok) {
         flash(verdict.message);
-        return;
+        return false;
       }
       const res = await fetch('/api/connect', {
         method: 'POST',
@@ -284,21 +287,213 @@ function Flow() {
       const data = await res.json();
       if (!data.ok) {
         flash(data.message || '连不上');
-        return;
+        return false;
       }
       setEdges((es) => {
         const filtered = es.filter((e) => !(e.target === conn.target && e.targetHandle === conn.targetHandle));
         return [...filtered, { ...data.edge, ...EDGE_STYLE }];
       });
+      if (opts.announce) {
+        const s = nodesRef.current.find((n) => n.id === conn.source);
+        const t = nodesRef.current.find((n) => n.id === conn.target);
+        flash(`已连：${s?.data?.name || conn.source}.${conn.sourceHandle} → ${t?.data?.name || conn.target}.${conn.targetHandle}`);
+      }
+      return true;
     },
     [flash]
   );
+
+  const onConnect = useCallback((conn) => connect(conn, { announce: true }), [connect]);
 
   const isValidConnection = useCallback((conn) => checkConnection(nodesRef.current, conn).ok, []);
 
   const onEdgesDelete = useCallback((deleted) => {
     for (const e of deleted) fetch(`/api/edge?id=${e.id}`, { method: 'DELETE' });
   }, []);
+
+  /* ------------------------------------------------------- 连线：落到哪就接哪 */
+
+  const nodeAt = (x, y) => {
+    const el = document.elementFromPoint(x, y);
+    return el?.closest?.('.react-flow__node')?.getAttribute('data-id') || null;
+  };
+  const onHandleAt = (x, y) => {
+    const el = document.elementFromPoint(x, y);
+    return !!el?.closest?.('.react-flow__handle');
+  };
+
+  // 拖线时把「能接的节点」点亮、「接不了的」压暗：连不上是因为类型，不是手抖
+  useEffect(() => {
+    const paint = () => {
+      const from = linking && nodesRef.current.find((n) => n.id === linking.nodeId);
+      for (const el of document.querySelectorAll('.react-flow__node')) {
+        const id = el.getAttribute('data-id');
+        el.classList.remove('lk-ok', 'lk-no', 'lk-hit', 'lk-self');
+        if (!from) continue;
+        if (id === from.id) {
+          el.classList.add('lk-self');
+          continue;
+        }
+        const target = nodesRef.current.find((n) => n.id === id);
+        if (canLand(from, linking, target, edgesRef.current)) {
+          el.classList.add(hoverRef.current === id ? 'lk-hit' : 'lk-ok');
+        } else {
+          el.classList.add('lk-no');
+        }
+      }
+    };
+    paint();
+    if (!linking) return;
+    let last = 0;
+    const move = (e) => {
+      const now = performance.now();
+      if (now - last < 60) return;
+      last = now;
+      const id = nodeAt(e.clientX, e.clientY);
+      if (id === hoverRef.current) return;
+      hoverRef.current = id;
+      paint();
+    };
+    window.addEventListener('pointermove', move, true);
+    return () => {
+      window.removeEventListener('pointermove', move, true);
+      hoverRef.current = null;
+      paint();
+    };
+  }, [linking]);
+
+  const openLinkPicker = useCallback(
+    (fromNode, fromHandle, x, y, showAll = false) => {
+      const mine = fromHandle.type === 'source' ? outPorts(fromNode) : inPorts(fromNode);
+      const dist = (n) =>
+        Math.abs(n.position.x - fromNode.position.x) + Math.abs(n.position.y - fromNode.position.y);
+      const rows = nodesRef.current
+        .filter((n) => n.id !== fromNode.id)
+        .map((n) => ({
+          node: n,
+          pair: pairsBetween(fromNode, fromHandle, n, edgesRef.current).find(
+            (p) => p.fromHandle === fromHandle.id
+          )
+        }))
+        .sort((p, q) => dist(p.node) - dist(q.node));
+
+      const ok = rows.filter((r) => r.pair);
+      const no = rows.filter((r) => !r.pair);
+
+      const items = [];
+      if (mine.length > 1) {
+        items.push({
+          title: '换个起点端口',
+          chips: mine.map((p) => ({
+            label: `${p.id} · ${PORT_TYPES[p.type]?.label || p.type}`,
+            keep: true,
+            active: p.id === fromHandle.id,
+            onClick: () => openLinkPicker(fromNode, { ...fromHandle, id: p.id, type: p.type }, x, y, showAll)
+          }))
+        });
+        items.push('-');
+      }
+      if (ok.length) {
+        items.push(
+          ...ok.map((r) => ({
+            label: `→ ${r.node.data?.name || r.node.type}`,
+            hint:
+              `${r.pair.sourceHandle} → ${r.pair.targetHandle}` +
+              (r.pair.replaced ? ' · 替换' : ''),
+            onClick: () => connect(r.pair, { announce: true })
+          }))
+        );
+      } else {
+        items.push({ label: '没有能接的节点', disabled: true });
+      }
+
+      // 类型对不上的默认收起来，面板才不至于被一堆灰条撑满
+      if (no.length) {
+        items.push('-');
+        if (showAll) {
+          items.push(
+            ...no.map((r) => ({
+              label: `· ${r.node.data?.name || r.node.type}`,
+              hint: '类型对不上',
+              disabled: true
+            })),
+            {
+              label: '收起这些',
+              hint: `${no.length} 个`,
+              onClick: () => openLinkPicker(fromNode, fromHandle, x, y, false)
+            }
+          );
+        } else {
+          items.push({
+            label: `另有 ${no.length} 个类型对不上`,
+            hint: '展开',
+            onClick: () => openLinkPicker(fromNode, fromHandle, x, y, true)
+          });
+        }
+      }
+
+      setMenu({
+        x,
+        y,
+        title: `从「${fromNode.data?.name || fromNode.type} · ${fromHandle.id}」连到…`,
+        items
+      });
+    },
+    [connect]
+  );
+
+  const onConnectStart = useCallback((_, p) => {
+    hoverRef.current = null;
+    setLinking({ nodeId: p.nodeId, id: p.handleId, type: p.handleType });
+  }, []);
+
+  const onConnectEnd = useCallback(
+    (evt, state) => {
+      const from = state?.fromHandle;
+      setLinking(null);
+      if (!from) return;
+      const fromId = from.nodeId || state?.fromNode?.id;
+      const fromNode = nodesRef.current.find((n) => n.id === fromId);
+      if (!fromNode) return;
+
+      // 正落在合法端口上，onConnect 已经把它连好了
+      if (state?.isValid && state?.toHandle) return;
+
+      const fromHandle = { id: from.id, type: from.type || 'source' };
+      const x = evt?.clientX || 0;
+      const y = evt?.clientY || 0;
+      const hitId = nodeAt(x, y) || hoverRef.current;
+      const toNode = hitId ? nodesRef.current.find((n) => n.id === hitId) : null;
+
+      // 精确落在某个对不上的端口上：如实说，不擅自改连别的口
+      if (toNode && onHandleAt(x, y)) {
+        const forward = fromHandle.type === 'source';
+        const verdict = checkConnection(nodesRef.current, {
+          source: forward ? fromNode.id : toNode.id,
+          sourceHandle: forward ? fromHandle.id : state?.toHandle?.id,
+          target: forward ? toNode.id : fromNode.id,
+          targetHandle: forward ? state?.toHandle?.id : fromHandle.id
+        });
+        flash(verdict.ok ? '这个端口接不上' : verdict.message);
+        return;
+      }
+
+      // 落在空白处：问你要连谁
+      if (!toNode || toNode.id === fromNode.id) {
+        openLinkPicker(fromNode, fromHandle, x, y);
+        return;
+      }
+
+      // 落在目标节点身上（不是端口）：替你挑一对最合适的端口
+      const pair = bestPair(fromNode, fromHandle, toNode, edgesRef.current);
+      if (!pair) {
+        flash(`「${fromNode.data?.name}」和「${toNode.data?.name}」之间没有类型对得上的端口`);
+        return;
+      }
+      connect(pair, { announce: true });
+    },
+    [connect, flash, openLinkPicker]
+  );
 
   const run = useCallback(async (from = entryId) => {
     if (running || !from) return;
@@ -452,12 +647,19 @@ function Flow() {
         '-',
         { label: '重命名', rename: true, hint: 'Enter' },
         { label: '复制节点', hint: '带配置', onClick: () => duplicateNode(node) },
+        {
+          label: '连接到…',
+          hint: outPorts(node).length ? '选目标' : '没有出口',
+          disabled: !outPorts(node).length,
+          onClick: () =>
+            openLinkPicker(node, { id: outPorts(node)[0].id, type: 'source' }, x, y)
+        },
         { label: '断开所有连线', onClick: () => disconnectAll(node.id) },
         '-',
         { label: '删除节点', danger: true, hint: 'Delete', onClick: () => removeNode(node.id) }
       ]
     }),
-    [disconnectAll, duplicateNode, entryId, removeNode, renameNode, run, setEntry]
+    [disconnectAll, duplicateNode, entryId, openLinkPicker, removeNode, renameNode, run, setEntry]
   );
 
   const nodeMenu = useCallback(
@@ -527,12 +729,12 @@ function Flow() {
     });
   }, []);
 
-  // ?menu=n_cli / ?menu=pane 把右键菜单直接摊开，方便截图、演示（加 &rename=1 看改名态）
+  // ?menu=n_cli / ?menu=pane / ?link=n_coord 把面板直接摊开，方便截图、演示
   const menuHookDone = useRef(false);
   useEffect(() => {
     if (!loaded || menuHookDone.current) return;
     const q = new URLSearchParams(window.location.search);
-    const want = q.get('menu');
+    const want = q.get('menu') || q.get('link');
     if (!want) return;
     menuHookDone.current = true;
     const x = window.innerWidth * 0.32;
@@ -542,8 +744,14 @@ function Flow() {
       return;
     }
     const node = nodesRef.current.find((n) => n.id === want);
-    if (node) setMenu({ ...buildNodeMenu(node, x, y), startRename: q.has('rename') });
-  }, [buildNodeMenu, buildPaneMenu, loaded, rf]);
+    if (!node) return;
+    if (q.get('link')) {
+      const out = outPorts(node)[0];
+      if (out) openLinkPicker(node, { id: out.id, type: 'source' }, x, y);
+      return;
+    }
+    setMenu({ ...buildNodeMenu(node, x, y), startRename: q.has('rename') });
+  }, [buildNodeMenu, buildPaneMenu, loaded, openLinkPicker, rf]);
 
   const selected = useMemo(() => nodes.find((n) => n.id === selectedId) || null, [nodes, selectedId]);
 
@@ -612,6 +820,8 @@ function Flow() {
                 setEdges((es) => applyEdgeChanges(changes, es));
               }}
               onConnect={onConnect}
+              onConnectStart={onConnectStart}
+              onConnectEnd={onConnectEnd}
               isValidConnection={isValidConnection}
               onEdgesDelete={onEdgesDelete}
               onNodeClick={(_, n) => setSelectedId(n.id)}
