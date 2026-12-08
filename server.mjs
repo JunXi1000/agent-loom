@@ -742,7 +742,23 @@ async function readBody(req) {
 }
 
 async function saveGraph() {
-  await writeFile(GRAPH_FILE, JSON.stringify(graph, null, 2), 'utf8');
+  // 固定键顺序：同一份图反复写回时不产生无意义的 diff
+  const ordered = {
+    entry: graph.entry,
+    nodes: graph.nodes.map((n) => {
+      const { id, type, position, width, height, data, ...rest } = n;
+      const out = { id, type, position };
+      if (width != null) out.width = width;
+      if (height != null) out.height = height;
+      out.data = data;
+      return { ...out, ...rest };
+    }),
+    edges: graph.edges.map((e) => {
+      const { id, source, sourceHandle, target, targetHandle, ...rest } = e;
+      return { id, source, sourceHandle, target, targetHandle, ...rest };
+    })
+  };
+  await writeFile(GRAPH_FILE, JSON.stringify(ordered, null, 2) + '\n', 'utf8');
 }
 
 async function serveFrom(res, base, rel) {
