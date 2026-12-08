@@ -19,6 +19,7 @@ import { BrowserNode, DbNode, ApiNode } from './nodes/env.jsx';
 import { CliNode } from './nodes/cli.jsx';
 import Inspector from './panels/Inspector.jsx';
 import RunLog from './panels/RunLog.jsx';
+import Menu from './panels/Menu.jsx';
 import { PORTS, PORT_TYPES, checkConnection } from './lib/ports.js';
 
 const ALL_NODE_TYPES = { ...nodeTypes, browser: BrowserNode, db: DbNode, api: ApiNode, cli: CliNode };
@@ -50,6 +51,9 @@ function cleanNode(n) {
   return out;
 }
 
+// 在输入框里点右键，要留给系统菜单（粘贴/复制），别抢
+const isEditable = (el) => !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+
 function descendants(nodes, edges, id) {
   const out = new Set([id]);
   let changed = true;
@@ -78,6 +82,7 @@ function Flow() {
   const [steps, setSteps] = useState({});
   const [toast, setToast] = useState('');
   const [loaded, setLoaded] = useState(false);
+  const [menu, setMenu] = useState(null);
 
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
@@ -295,8 +300,8 @@ function Flow() {
     for (const e of deleted) fetch(`/api/edge?id=${e.id}`, { method: 'DELETE' });
   }, []);
 
-  const run = useCallback(async () => {
-    if (running) return;
+  const run = useCallback(async (from = entryId) => {
+    if (running || !from) return;
     setRunning(true);
     setLogs([]);
     setArtifacts({});
@@ -306,7 +311,7 @@ function Flow() {
     const res = await fetch('/api/run', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ from: entryId })
+      body: JSON.stringify({ from })
     });
     const data = await res.json();
     if (!data.ok) {
@@ -337,8 +342,8 @@ function Flow() {
   }, [flash]);
 
   const addNode = useCallback(
-    async (type, label) => {
-      const p = rf.screenToFlowPosition({
+    async (type, label, at) => {
+      const p = at || rf.screenToFlowPosition({
         x: window.innerWidth * 0.45,
         y: window.innerHeight * 0.4
       });
@@ -354,10 +359,191 @@ function Flow() {
         return;
       }
       setNodes((ns) => [...ns, { ...r.node, data: { ...r.node.data, status: 'idle' } }]);
-      flash(`已开一个${label}窗口`);
+      flash(`已加「${label}」`);
     },
     [flash, rf]
   );
+
+  /* ------------------------------------------------------------ 右键菜单 */
+
+  const closeMenu = useCallback(() => setMenu(null), []);
+
+  const refreshEntry = useCallback(async () => {
+    const g = await (await fetch('/api/graph')).json();
+    setEntryId(g.graph.entry);
+  }, []);
+
+  const removeNode = useCallback(
+    async (id) => {
+      const name = nameOf(id);
+      await fetch(`/api/node?id=${id}`, { method: 'DELETE' });
+      setNodes((ns) => ns.filter((n) => n.id !== id));
+      setEdges((es) => es.filter((e) => e.source !== id && e.target !== id));
+      setSelectedId(null);
+      await refreshEntry();
+      flash(`已删除「${name}」，连线一起带走`);
+    },
+    [flash, nameOf, refreshEntry]
+  );
+
+  const duplicateNode = useCallback(
+    async (node) => {
+      const r = await (
+        await fetch('/api/add', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            type: node.type,
+            x: node.position.x + 48,
+            y: node.position.y + 48,
+            width: node.width,
+            height: node.height,
+            data: { ...(node.data || {}), name: `${node.data?.name || node.type} 副本` }
+          })
+        })
+      ).json();
+      if (!r.ok) {
+        flash(r.message || '复制失败');
+        return;
+      }
+      setNodes((ns) => [...ns, { ...r.node, data: { ...r.node.data, status: 'idle' } }]);
+      setSelectedId(r.node.id);
+      flash(`已复制「${node.data?.name || node.type}」，配置原样带过来`);
+    },
+    [flash]
+  );
+
+  const disconnectAll = useCallback(
+    async (id) => {
+      const gone = edgesRef.current.filter((e) => e.source === id || e.target === id);
+      if (!gone.length) {
+        flash('这个节点没有连线');
+        return;
+      }
+      await Promise.all(gone.map((e) => fetch(`/api/edge?id=${e.id}`, { method: 'DELETE' })));
+      setEdges((es) => es.filter((e) => e.source !== id && e.target !== id));
+      flash(`断开 ${gone.length} 条连线`);
+    },
+    [flash]
+  );
+
+  const renameNode = useCallback(
+    (id, name) => {
+      patch(id, { name });
+      flash(`改名：${name}`);
+    },
+    [flash, patch]
+  );
+
+  const buildNodeMenu = useCallback(
+    (node, x, y) => ({
+      x,
+      y,
+      title: `${node.data?.name || node.type} · ${node.type}`,
+      name: node.data?.name,
+      onRename: (v) => renameNode(node.id, v),
+      items: [
+        { label: '从这里运行', hint: '含下游', onClick: () => run(node.id) },
+        {
+          label: node.id === entryId ? '当前入口' : '设为入口',
+          disabled: node.id === entryId,
+          onClick: () => setEntry(node.id)
+        },
+        '-',
+        { label: '重命名', rename: true, hint: 'Enter' },
+        { label: '复制节点', hint: '带配置', onClick: () => duplicateNode(node) },
+        { label: '断开所有连线', onClick: () => disconnectAll(node.id) },
+        '-',
+        { label: '删除节点', danger: true, hint: 'Delete', onClick: () => removeNode(node.id) }
+      ]
+    }),
+    [disconnectAll, duplicateNode, entryId, removeNode, renameNode, run, setEntry]
+  );
+
+  const nodeMenu = useCallback(
+    (evt, node) => {
+      if (isEditable(evt.target)) return;
+      evt.preventDefault();
+      setSelectedId(node.id);
+      setMenu(buildNodeMenu(node, evt.clientX, evt.clientY));
+    },
+    [buildNodeMenu]
+  );
+
+  const buildPaneMenu = useCallback(
+    (x, y, at) => ({
+      x,
+      y,
+      title: '画布',
+      items: [
+        {
+          title: '在这里新建',
+          chips: [
+            { label: '入口', onClick: () => addNode('entry', '入口', at) },
+            { label: '规范', onClick: () => addNode('spec', '规范', at) },
+            { label: '总控', onClick: () => addNode('coordinator', '总控', at) },
+            { label: 'Agent', onClick: () => addNode('agent', 'Agent', at) },
+            { label: '验收', onClick: () => addNode('verify', '验收', at) },
+            { label: '页面', onClick: () => addNode('browser', '页面', at) },
+            { label: '数据库', onClick: () => addNode('db', '数据库', at) },
+            { label: '接口', onClick: () => addNode('api', '接口', at) },
+            { label: '终端', onClick: () => addNode('cli', '终端', at) }
+          ]
+        },
+        '-',
+        { label: '校验图', onClick: validate },
+        { label: '清空缓存', onClick: clearCache }
+      ]
+    }),
+    [addNode, clearCache, validate]
+  );
+
+  const paneMenu = useCallback(
+    (evt) => {
+      if (isEditable(evt.target)) return;
+      evt.preventDefault();
+      const at = rf.screenToFlowPosition({ x: evt.clientX, y: evt.clientY });
+      setMenu(buildPaneMenu(evt.clientX, evt.clientY, at));
+    },
+    [buildPaneMenu, rf]
+  );
+
+  const edgeMenu = useCallback((evt, edge) => {
+    evt.preventDefault();
+    setMenu({
+      x: evt.clientX,
+      y: evt.clientY,
+      title: '连线',
+      items: [
+        {
+          label: '删除这条连线',
+          danger: true,
+          onClick: () => {
+            fetch(`/api/edge?id=${edge.id}`, { method: 'DELETE' });
+            setEdges((es) => es.filter((e) => e.id !== edge.id));
+          }
+        }
+      ]
+    });
+  }, []);
+
+  // ?menu=n_cli / ?menu=pane 把右键菜单直接摊开，方便截图、演示（加 &rename=1 看改名态）
+  const menuHookDone = useRef(false);
+  useEffect(() => {
+    if (!loaded || menuHookDone.current) return;
+    const q = new URLSearchParams(window.location.search);
+    const want = q.get('menu');
+    if (!want) return;
+    menuHookDone.current = true;
+    const x = window.innerWidth * 0.32;
+    const y = window.innerHeight * 0.26;
+    if (want === 'pane') {
+      setMenu(buildPaneMenu(x, y, rf.screenToFlowPosition({ x, y })));
+      return;
+    }
+    const node = nodesRef.current.find((n) => n.id === want);
+    if (node) setMenu({ ...buildNodeMenu(node, x, y), startRename: q.has('rename') });
+  }, [buildNodeMenu, buildPaneMenu, loaded, rf]);
 
   const selected = useMemo(() => nodes.find((n) => n.id === selectedId) || null, [nodes, selectedId]);
 
@@ -372,7 +558,7 @@ function Flow() {
             Loom 织机
             <span className="sub">节点式多智能体画布</span>
           </div>
-          <button className="primary" onClick={run} disabled={running || !loaded}>
+          <button className="primary" onClick={() => run()} disabled={running || !loaded}>
             {running ? '运行中…' : '从入口运行'}
           </button>
           <button onClick={validate}>校验图</button>
@@ -430,6 +616,9 @@ function Flow() {
               onEdgesDelete={onEdgesDelete}
               onNodeClick={(_, n) => setSelectedId(n.id)}
               onPaneClick={() => setSelectedId(null)}
+              onNodeContextMenu={nodeMenu}
+              onPaneContextMenu={paneMenu}
+              onEdgeContextMenu={edgeMenu}
               fitView
               fitViewOptions={{ padding: 0.22 }}
               minZoom={0.25}
@@ -475,6 +664,7 @@ function Flow() {
 
         <RunLog logs={logs} collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />
         {toast && <div className="toast">{toast}</div>}
+        {menu && <Menu menu={menu} onClose={closeMenu} />}
       </div>
     </NodeEdit.Provider>
   );

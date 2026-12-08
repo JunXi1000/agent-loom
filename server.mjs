@@ -1515,13 +1515,18 @@ const server = createServer(async (req, res) => {
     const body = await readBody(req);
     const type = body.type;
     if (!PORTS[type]) return json(res, { ok: false, message: `未知节点类型 ${type}` }, 400);
+    // 复制节点时会把原节点的配置带过来；运行态字段不能落盘
+    const data = { ...(DEFAULTS[type] || {}), ...(body.data || {}) };
+    for (const k of ['status', 'summary', 'verdict', 'isEntry', 'depth']) delete data[k];
     const node = {
       id: `n_${uid()}`,
       type,
       position: { x: Math.round(body.x ?? 200), y: Math.round(body.y ?? 200) },
       ...(DEFAULT_SIZE[type] ? DEFAULT_SIZE[type] : {}),
-      data: { ...DEFAULTS[type] }
+      data
     };
+    if (Number.isFinite(body.width)) node.width = Math.round(body.width);
+    if (Number.isFinite(body.height)) node.height = Math.round(body.height);
     graph.nodes.push(node);
     await saveGraph();
     return json(res, { ok: true, node });

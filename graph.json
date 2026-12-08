@@ -118,8 +118,8 @@
       "id": "n_browser",
       "type": "browser",
       "position": {
-        "x": 600,
-        "y": 620
+        "x": 565.1385189702609,
+        "y": 586.6542355367714
       },
       "width": 460,
       "height": 320,
@@ -163,25 +163,18 @@
       }
     },
     {
-      "id": "n_cli",
-      "type": "cli",
+      "id": "n_9q4c9ax",
+      "type": "browser",
       "position": {
-        "x": 1660,
-        "y": 40
+        "x": 1576,
+        "y": 273
       },
-      "width": 560,
-      "height": 360,
+      "width": 460,
+      "height": 320,
       "data": {
-        "name": "Claude Code",
-        "role": "CLI · 本地进程",
-        "command": "claude -p",
-        "cwd": ".",
-        "prompt": "",
-        "timeout": 180,
-        "tools": [
-          "shell",
-          "write"
-        ]
+        "name": "前端页面",
+        "role": "预览 · 真渲染",
+        "url": "http://127.0.0.1:7792/demo/"
       }
     }
   ],

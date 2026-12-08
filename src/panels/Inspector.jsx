@@ -77,6 +77,20 @@ export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact
         </>
       )}
 
+      <div className="field" style={{ marginTop: 10 }}>
+        <label>名称与职责</label>
+        <input className="ins-input" value={d.name || ''} onChange={(e) => onPatch(node.id, { name: e.target.value })} />
+        <input
+          className="ins-input"
+          placeholder="岗位，一句话说清它管什么"
+          value={d.role || ''}
+          onChange={(e) => onPatch(node.id, { role: e.target.value })}
+        />
+        <div className="hint" style={{ marginTop: 5 }}>
+          名字是别的 Agent 用 <code>ask_agent</code> 找它的依据，改完要一致。
+        </div>
+      </div>
+
       <div className="field" style={{ marginTop: 12 }}>
         <button className="primary" onClick={() => onSetEntry(node.id)} disabled={isEntry}>
           {isEntry ? '当前入口' : '设为入口'}
