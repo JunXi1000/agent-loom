@@ -1,0 +1,245 @@
+{
+  "entry": "n_entry",
+  "nodes": [
+    {
+      "id": "n_entry",
+      "type": "entry",
+      "position": {
+        "x": 0,
+        "y": 210
+      },
+      "data": {
+        "name": "目标输入",
+        "prompt": "把首页的间距与颜色按 design.md 过一遍，落到 style.css，不要直接提交"
+      }
+    },
+    {
+      "id": "n_orch",
+      "type": "coordinator",
+      "position": {
+        "x": 300,
+        "y": 196
+      },
+      "data": {
+        "name": "总控",
+        "role": "拆解 · 派发",
+        "tools": [
+          "plan",
+          "dispatch",
+          "read"
+        ],
+        "canDelegate": true
+      }
+    },
+    {
+      "id": "n_spec",
+      "type": "spec",
+      "position": {
+        "x": 300,
+        "y": 430
+      },
+      "data": {
+        "name": "design.md",
+        "role": "规范 · 只读",
+        "text": "- 间距只允许 4 / 8 / 12 / 24 四档\n- 标题层级 15 / 14 / 13，正文 13\n- 颜色只走 CSS 变量，不写 hex\n- 字重只有 400 / 500"
+      }
+    },
+    {
+      "id": "n_wb",
+      "type": "agent",
+      "position": {
+        "x": 650,
+        "y": 56
+      },
+      "data": {
+        "name": "WorkBuddy",
+        "role": "规范 · 样式落地",
+        "adapter": "openai",
+        "tools": [
+          "read",
+          "write"
+        ],
+        "strict": true
+      }
+    },
+    {
+      "id": "n_dsh",
+      "type": "agent",
+      "position": {
+        "x": 650,
+        "y": 330
+      },
+      "data": {
+        "name": "DeepSeek Harness",
+        "role": "批量 · 构建",
+        "adapter": "acp",
+        "tools": [
+          "read",
+          "write",
+          "shell",
+          "build"
+        ],
+        "strict": true
+      }
+    },
+    {
+      "id": "n_verify",
+      "type": "verify",
+      "position": {
+        "x": 1010,
+        "y": 190
+      },
+      "data": {
+        "name": "验收",
+        "role": "机器判定",
+        "tools": [
+          "verify",
+          "read"
+        ]
+      }
+    },
+    {
+      "id": "n_db",
+      "type": "db",
+      "position": {
+        "x": 40,
+        "y": 620
+      },
+      "width": 500,
+      "height": 360,
+      "data": {
+        "name": "数据库",
+        "role": "只读 · SQLite",
+        "dbPath": "./dev.db",
+        "sql": "SELECT id, user_id, amount_cents, status FROM orders ORDER BY id DESC LIMIT 12"
+      }
+    },
+    {
+      "id": "n_browser",
+      "type": "browser",
+      "position": {
+        "x": 600,
+        "y": 620
+      },
+      "width": 460,
+      "height": 320,
+      "data": {
+        "name": "前端页面",
+        "role": "预览 · 真渲染",
+        "url": "http://127.0.0.1:7792/demo/"
+      }
+    },
+    {
+      "id": "n_api",
+      "type": "api",
+      "position": {
+        "x": 1120,
+        "y": 620
+      },
+      "width": 440,
+      "height": 320,
+      "data": {
+        "name": "接口",
+        "role": "请求 · 响应",
+        "method": "GET",
+        "url": "http://127.0.0.1:7792/api/graph",
+        "body": ""
+      }
+    },
+    {
+      "id": "n_health",
+      "type": "verify",
+      "position": {
+        "x": 1660,
+        "y": 740
+      },
+      "data": {
+        "name": "环境体检",
+        "role": "三个窗口的采集结果",
+        "tools": [
+          "verify",
+          "read"
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "n_entry",
+      "sourceHandle": "prompt",
+      "target": "n_orch",
+      "targetHandle": "prompt"
+    },
+    {
+      "id": "e2",
+      "source": "n_orch",
+      "sourceHandle": "task1",
+      "target": "n_wb",
+      "targetHandle": "prompt"
+    },
+    {
+      "id": "e3",
+      "source": "n_orch",
+      "sourceHandle": "task2",
+      "target": "n_dsh",
+      "targetHandle": "prompt"
+    },
+    {
+      "id": "e4",
+      "source": "n_spec",
+      "sourceHandle": "spec",
+      "target": "n_wb",
+      "targetHandle": "spec"
+    },
+    {
+      "id": "e5",
+      "source": "n_spec",
+      "sourceHandle": "spec",
+      "target": "n_dsh",
+      "targetHandle": "spec"
+    },
+    {
+      "id": "e6",
+      "source": "n_wb",
+      "sourceHandle": "artifact",
+      "target": "n_verify",
+      "targetHandle": "artifact"
+    },
+    {
+      "id": "e7",
+      "source": "n_dsh",
+      "sourceHandle": "artifact",
+      "target": "n_verify",
+      "targetHandle": "artifact2"
+    },
+    {
+      "id": "e8",
+      "source": "n_spec",
+      "sourceHandle": "spec",
+      "target": "n_verify",
+      "targetHandle": "spec"
+    },
+    {
+      "id": "e9",
+      "source": "n_db",
+      "sourceHandle": "artifact",
+      "target": "n_health",
+      "targetHandle": "artifact"
+    },
+    {
+      "id": "e10",
+      "source": "n_browser",
+      "sourceHandle": "artifact",
+      "target": "n_health",
+      "targetHandle": "artifact2"
+    },
+    {
+      "id": "e11",
+      "source": "n_api",
+      "sourceHandle": "artifact",
+      "target": "n_health",
+      "targetHandle": "artifact3"
+    }
+  ]
+}

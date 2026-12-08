@@ -1,0 +1,184 @@
+import { TOOLS } from '../lib/ports.js';
+
+const TYPE_LABEL = {
+  entry: '目标输入',
+  spec: '规范常量',
+  coordinator: '总控 Agent',
+  agent: '执行 Agent',
+  verify: '验收节点',
+  browser: '页面预览窗口',
+  db: '数据库窗口',
+  api: '接口窗口'
+};
+
+const ENV = ['browser', 'db', 'api'];
+
+export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact, runStep }) {
+  if (!node) {
+    return (
+      <aside className="inspector">
+        <div className="empty">
+          点一个节点看它的配置。
+          <br />
+          <br />
+          左侧是输入端口，右侧是输出端口，颜色代表类型：文本、规范、产物、判定。只有同类型才能连上。
+          <br />
+          <br />
+          任意节点都能设为入口，从它开始跑；改一个节点只会重跑它和它的下游。
+        </div>
+      </aside>
+    );
+  }
+
+  const d = node.data || {};
+  const toggleTool = (t) => {
+    const list = d.tools || [];
+    const next = list.includes(t) ? list.filter((x) => x !== t) : [...list, t];
+    onPatch(node.id, { tools: next });
+  };
+
+  return (
+    <aside className="inspector">
+      <h3>{d.name}</h3>
+      <div className="sub">
+        {TYPE_LABEL[node.type] || node.type} · {d.role || '未填职责'}
+      </div>
+
+      <div className="kv">
+        <span>节点 id</span>
+        <span>{node.id}</span>
+      </div>
+      <div className="kv">
+        <span>状态</span>
+        <span>{d.status || 'idle'}</span>
+      </div>
+      <div className="kv">
+        <span>入口</span>
+        <span>{isEntry ? '是' : '否'}</span>
+      </div>
+
+      <div className="field" style={{ marginTop: 12 }}>
+        <button className="primary" onClick={() => onSetEntry(node.id)} disabled={isEntry}>
+          {isEntry ? '当前入口' : '设为入口'}
+        </button>
+      </div>
+
+      {node.type === 'entry' && (
+        <div className="field">
+          <label>目标</label>
+          <textarea rows={4} value={d.prompt || ''} onChange={(e) => onPatch(node.id, { prompt: e.target.value })} />
+        </div>
+      )}
+
+      {node.type === 'spec' && (
+        <div className="field">
+          <label>规范条目（每次一条，以 - 开头）</label>
+          <textarea rows={6} value={d.text || ''} onChange={(e) => onPatch(node.id, { text: e.target.value })} />
+          <div className="hint" style={{ marginTop: 5 }}>
+            验收节点会逐条比对，产物里没出现这条就会被判未落实。
+          </div>
+        </div>
+      )}
+
+      {ENV.includes(node.type) && (
+        <div className="field">
+          <label>窗口配置</label>
+          {node.type === 'browser' && (
+            <input className="ins-input" value={d.url || ''} onChange={(e) => onPatch(node.id, { url: e.target.value })} />
+          )}
+          {node.type === 'db' && (
+            <>
+              <input
+                className="ins-input"
+                value={d.dbPath || './dev.db'}
+                onChange={(e) => onPatch(node.id, { dbPath: e.target.value })}
+              />
+              <textarea rows={3} value={d.sql || ''} onChange={(e) => onPatch(node.id, { sql: e.target.value })} />
+            </>
+          )}
+          {node.type === 'api' && (
+            <>
+              <input className="ins-input" value={d.method || 'GET'} onChange={(e) => onPatch(node.id, { method: e.target.value })} />
+              <input className="ins-input" value={d.url || ''} onChange={(e) => onPatch(node.id, { url: e.target.value })} />
+            </>
+          )}
+          <div className="hint" style={{ marginTop: 6 }}>
+            窗口里做的操作会写回图里；跑图时它会把采集结果当成产物交给下游。
+          </div>
+        </div>
+      )}
+
+      {node.type !== 'entry' && node.type !== 'spec' && !ENV.includes(node.type) && (
+        <>
+          <div className="field">
+            <label>工具白名单 · 服务端强制校验</label>
+            <div className="tool-grid">
+              {Object.entries(TOOLS).map(([key, label]) => {
+                const on = (d.tools || []).includes(key);
+                return (
+                  <button
+                    key={key}
+                    className="tool-toggle"
+                    data-on={on ? '1' : '0'}
+                    data-hot={key === 'write' || key === 'shell' ? '1' : '0'}
+                    onClick={() => toggleTool(key)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="hint" style={{ marginTop: 6 }}>
+              去掉「写文件」，这个节点就产不出交付物；去掉「验收」，它就判不了。不是提示词约束，是执行时直接拒绝。
+            </div>
+          </div>
+
+          {node.type === 'agent' && (
+            <div className="field">
+              <label>自检模式</label>
+              <button
+                className="tool-toggle"
+                data-on={d.strict ? '1' : '0'}
+                onClick={() => onPatch(node.id, { strict: !d.strict })}
+              >
+                {d.strict ? '严格（按规范逐条自检）' : '宽松（会留违规）'}
+              </button>
+              <div className="hint" style={{ marginTop: 6 }}>
+                切到严格再跑一次，只有这个节点和它的下游会重算，其它走缓存。
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {runStep && (
+        <div className="field">
+          <label>上次执行</label>
+          <div className="kv">
+            <span>结果</span>
+            <span>{runStep.status}</span>
+          </div>
+          {runStep.summary && (
+            <div className="kv">
+              <span>摘要</span>
+              <span>{runStep.summary}</span>
+            </div>
+          )}
+          {runStep.reasons?.map((r, i) => (
+            <div key={i} className="kv">
+              <span>未通过</span>
+              <span>{r}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {artifact && (
+        <div className="field">
+          <label>交付物</label>
+          <div className="artifact">{artifact}</div>
+        </div>
+      )}
+    </aside>
+  );
+}

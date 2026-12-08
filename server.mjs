@@ -1,0 +1,945 @@
+import { createServer } from 'node:http';
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { join, dirname, normalize, extname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+
+const ROOT = dirname(fileURLToPath(import.meta.url));
+const DIST = join(ROOT, 'dist');
+const RUNS = join(ROOT, 'runs');
+const GRAPH_FILE = join(ROOT, 'graph.json');
+const PORT = Number(process.env.PORT || 7792);
+
+const DEV_DB = join(ROOT, 'dev.db');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2'
+};
+
+const uid = () => Math.random().toString(36).slice(2, 9);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sha = (s) => createHash('sha1').update(s).digest('hex').slice(0, 12);
+
+/* ---------------------------------------------------------------- 端口类型 */
+
+const PORT_TYPES = {
+  text: { label: '文本', series: 1 },
+  spec: { label: '规范', series: 6 },
+  artifact: { label: '产物', series: 4 },
+  verdict: { label: '判定', series: 2 }
+};
+
+const PORTS = {
+  entry: {
+    in: [],
+    out: [{ id: 'prompt', type: 'text' }]
+  },
+  spec: {
+    in: [],
+    out: [{ id: 'spec', type: 'spec' }]
+  },
+  coordinator: {
+    in: [{ id: 'prompt', type: 'text' }],
+    out: [
+      { id: 'task1', type: 'text' },
+      { id: 'task2', type: 'text' }
+    ]
+  },
+  agent: {
+    in: [
+      { id: 'prompt', type: 'text' },
+      { id: 'spec', type: 'spec', optional: true }
+    ],
+    out: [{ id: 'artifact', type: 'artifact' }]
+  },
+  verify: {
+    in: [
+      { id: 'artifact', type: 'artifact' },
+      { id: 'artifact2', type: 'artifact', optional: true },
+      { id: 'artifact3', type: 'artifact', optional: true },
+      { id: 'spec', type: 'spec', optional: true }
+    ],
+    out: [{ id: 'verdict', type: 'verdict' }]
+  },
+  /* 环境窗口：既是能用的工具面板，也是数据流里的节点 */
+  browser: {
+    in: [],
+    out: [{ id: 'artifact', type: 'artifact' }]
+  },
+  db: {
+    in: [],
+    out: [{ id: 'artifact', type: 'artifact' }]
+  },
+  api: {
+    in: [],
+    out: [{ id: 'artifact', type: 'artifact' }]
+  }
+};
+
+/* ------------------------------------------------------------------ 策略层 */
+
+const TOOLS = {
+  dispatch: { label: '派发', hint: '把子任务交给下游节点' },
+  plan: { label: '拆解', hint: '把目标拆成子任务' },
+  read: { label: '读文件', hint: '读工作区文件' },
+  write: { label: '写文件', hint: '产出交付物' },
+  shell: { label: '执行命令', hint: '跑任意命令' },
+  build: { label: '构建', hint: '跑构建与测试' },
+  verify: { label: '验收', hint: '按规则判定产物' }
+};
+
+const MAX_DEPTH = 3;
+const MAX_FANOUT = 3;
+
+/* 新建节点时的默认配置 */
+const DEFAULTS = {
+  entry: { name: '目标输入', role: '任务起点', prompt: '' },
+  spec: { name: 'design.md', role: '规范 · 只读', text: '- ' },
+  coordinator: { name: '总控', role: '拆解 · 派发', tools: ['plan', 'dispatch', 'read'] },
+  agent: { name: '新 Agent', role: '待配置 · 点击右侧填', adapter: 'openai', tools: ['read', 'write'], strict: true },
+  verify: { name: '验收', role: '机器判定', tools: ['verify'] },
+  browser: { name: '前端页面', role: '预览 · 真渲染', url: 'http://127.0.0.1:7792/demo/' },
+  db: { name: '数据库', role: '只读 · SQLite', dbPath: './dev.db', sql: 'SELECT id, user_id, amount_cents, status FROM orders ORDER BY id DESC LIMIT 12' },
+  api: { name: '接口', role: '请求 · 响应', method: 'GET', url: 'http://127.0.0.1:7792/api/graph', body: '' }
+};
+
+const DEFAULT_SIZE = {
+  browser: { width: 460, height: 320 },
+  db: { width: 500, height: 360 },
+  api: { width: 440, height: 320 }
+};
+
+/* ------------------------------------------------------------------ 状态层 */
+
+let graph = JSON.parse(await readFile(GRAPH_FILE, 'utf8'));
+const cache = new Map();
+const runs = [];
+const clients = new Set();
+let running = null;
+
+function emit(evt) {
+  const payload = `data: ${JSON.stringify(evt)}\n\n`;
+  for (const res of clients) {
+    try {
+      res.write(payload);
+    } catch {
+      clients.delete(res);
+    }
+  }
+}
+
+const nodeOf = (id) => graph.nodes.find((n) => n.id === id);
+
+function portsOf(node) {
+  return PORTS[node.type] || { in: [], out: [] };
+}
+
+function portDef(node, handle, dir) {
+  return portsOf(node)[dir].find((p) => p.id === handle);
+}
+
+/* -------------------------------------------------------------- 图校验 */
+
+function hasCycle(nodes, edges, extra) {
+  const all = extra ? [...edges, extra] : edges;
+  const adj = new Map();
+  for (const e of all) {
+    if (!adj.has(e.source)) adj.set(e.source, []);
+    adj.get(e.source).push(e.target);
+  }
+  const state = new Map();
+  const walk = (id) => {
+    if (state.get(id) === 1) return true;
+    if (state.get(id) === 2) return false;
+    state.set(id, 1);
+    for (const next of adj.get(id) || []) if (walk(next)) return true;
+    state.set(id, 2);
+    return false;
+  };
+  for (const n of nodes) if (walk(n.id)) return true;
+  return false;
+}
+
+function checkEdge({ source, sourceHandle, target, targetHandle }) {
+  const s = nodeOf(source);
+  const t = nodeOf(target);
+  if (!s || !t) return { ok: false, code: 'NODE_MISSING', message: '节点不存在' };
+  if (source === target) return { ok: false, code: 'SELF', message: '不能连自己' };
+  const sp = portDef(s, sourceHandle, 'out');
+  const tp = portDef(t, targetHandle, 'in');
+  if (!sp) return { ok: false, code: 'PORT_MISSING', message: `输出端口 ${sourceHandle} 不存在` };
+  if (!tp) return { ok: false, code: 'PORT_MISSING', message: `输入端口 ${targetHandle} 不存在` };
+  if (sp.type !== tp.type) {
+    return {
+      ok: false,
+      code: 'TYPE_MISMATCH',
+      message: `类型不匹配：${PORT_TYPES[sp.type].label} 接不进 ${PORT_TYPES[tp.type].label}`
+    };
+  }
+  if (hasCycle(graph.nodes, graph.edges, { source, target })) {
+    return { ok: false, code: 'CYCLE', message: '这条边会成环，图必须是 DAG' };
+  }
+  return { ok: true, type: sp.type };
+}
+
+function inputsOf(node, edges = graph.edges) {
+  return edges
+    .filter((e) => e.target === node.id)
+    .map((e) => ({ targetHandle: e.targetHandle, source: e.source, sourceHandle: e.sourceHandle }));
+}
+
+function missingInputs(node) {
+  const incoming = inputsOf(node);
+  return portsOf(node)
+    .in.filter((p) => !p.optional && !incoming.some((i) => i.targetHandle === p.id))
+    .map((p) => PORT_TYPES[p.type].label);
+}
+
+/* ------------------------------------------------------------ 执行集合 */
+
+function reachableFrom(rootId) {
+  const forward = new Set([rootId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const e of graph.edges) {
+      if (forward.has(e.source) && !forward.has(e.target)) {
+        forward.add(e.target);
+        changed = true;
+      }
+    }
+  }
+  const set = new Set(forward);
+  const stack = [...forward];
+  while (stack.length) {
+    const id = stack.pop();
+    for (const e of graph.edges) {
+      if (e.target === id && !set.has(e.source)) {
+        set.add(e.source);
+        stack.push(e.source);
+      }
+    }
+  }
+  return set;
+}
+
+function topoOrder(ids) {
+  const inDeg = new Map([...ids].map((id) => [id, 0]));
+  const adj = new Map([...ids].map((id) => [id, []]));
+  for (const e of graph.edges) {
+    if (!ids.has(e.source) || !ids.has(e.target)) continue;
+    adj.get(e.source).push(e.target);
+    inDeg.set(e.target, (inDeg.get(e.target) || 0) + 1);
+  }
+  const queue = [...ids].filter((id) => (inDeg.get(id) || 0) === 0);
+  const order = [];
+  while (queue.length) {
+    const id = queue.shift();
+    order.push(id);
+    for (const next of adj.get(id) || []) {
+      inDeg.set(next, inDeg.get(next) - 1);
+      if (inDeg.get(next) === 0) queue.push(next);
+    }
+  }
+  return order;
+}
+
+/* -------------------------------------------------------------- 节点执行 */
+
+function nowLabel() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function makeArtifact(node, task, spec) {
+  const strict = !!node.data.strict;
+  const violations = strict
+    ? []
+    : [
+        'pages/home.css: 间距 10px，不在 4 / 8 / 12 / 24 四档',
+        'components/Card.css: 标题字重 600，只允许 400 / 500'
+      ];
+  const files = 6;
+  const lines = [];
+  lines.push(`# ${node.data.name || '执行节点'} 交付物`);
+  lines.push('');
+  lines.push('## 任务');
+  lines.push(task.split('\n')[0].slice(0, 120));
+  lines.push('');
+  lines.push('## 产物');
+  lines.push(`- 改动文件：${files}`);
+  lines.push('- 间距映射：10px → 8px，14px → 12px，18px → 24px');
+  lines.push('- 颜色：14 处硬编码 hex 已抽成变量');
+  lines.push('- patch：runs/ 下留档，未直接提交');
+  if (spec) {
+    lines.push('');
+    lines.push('## 遵循的规范');
+    lines.push(spec.trim());
+  }
+  lines.push('');
+  lines.push('## 违规');
+  if (violations.length) for (const v of violations) lines.push(`- ${v}`);
+  else lines.push('- 无');
+  return { text: lines.join('\n'), violations };
+}
+
+/* ---------------------------------------------------- 环境窗口（真跑，不是模拟） */
+
+let sqliteMod = null;
+async function sqlite() {
+  if (!sqliteMod) sqliteMod = await import('node:sqlite');
+  return sqliteMod;
+}
+
+function dbFile(p) {
+  const f = p && String(p).trim() ? String(p).trim() : './dev.db';
+  if (/^([a-zA-Z]:[\\/]|[\\/])/.test(f)) return f;
+  return join(ROOT, f);
+}
+
+async function withDb(fn, file) {
+  const { DatabaseSync } = await sqlite();
+  const db = new DatabaseSync(dbFile(file), { readOnly: true });
+  try {
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+export async function dbTables(file) {
+  return withDb((db) => {
+    const names = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    return names.map((name) => {
+      const n = db.prepare(`SELECT count(*) AS n FROM "${name}"`).get().n;
+      const cols = db.prepare(`PRAGMA table_info("${name}")`).all().map((c) => ({ name: c.name, type: c.type }));
+      return { name, rows: n, columns: cols };
+    });
+  }, file);
+}
+
+const MAX_ROWS = 300;
+
+export async function dbQuery(sql, file) {
+  const trimmed = String(sql || '').trim();
+  if (!trimmed) throw Object.assign(new Error('SQL 是空的'), { code: 'INPUT' });
+  if (/;\s*\S/.test(trimmed)) throw Object.assign(new Error('一次只能跑一条语句'), { code: 'SQLLITE' });
+  if (/^\s*(attach|detach|pragma|vacuum|insert|update|delete|drop|alter|create)/i.test(trimmed)) {
+    throw Object.assign(new Error('只读窗口：只允许 SELECT / WITH'), { code: 'READONLY' });
+  }
+  return withDb((db) => {
+    const t0 = Date.now();
+    const stmt = db.prepare(trimmed);
+    const columns = stmt.columns().map((c) => c.name);
+    const rows = stmt.all().slice(0, MAX_ROWS).map((r) => columns.map((c) => (r[c] === null ? null : r[c])));
+    return { columns, rows, ms: Date.now() - t0, truncated: rows.length >= MAX_ROWS };
+  }, file);
+}
+
+export async function probeHttp({ method = 'GET', url, headers, body } = {}) {
+  if (!url) throw Object.assign(new Error('没有填 URL'), { code: 'INPUT' });
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    throw Object.assign(new Error(`URL 不合法：${url}`), { code: 'INPUT' });
+  }
+  const t0 = Date.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const res = await fetch(target, {
+      method,
+      headers: headers && Object.keys(headers).length ? headers : body ? { 'content-type': 'application/json' } : undefined,
+      body: method === 'GET' || method === 'HEAD' ? undefined : body || undefined,
+      signal: ctl.signal
+    });
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      /* 不是 JSON 就按文本回去 */
+    }
+    return {
+      ok: res.ok,
+      status: res.status,
+      ms: Date.now() - t0,
+      bytes: Buffer.byteLength(text),
+      headers: Object.fromEntries(res.headers.entries()),
+      body: text.slice(0, 20000),
+      json: parsed
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      ms: Date.now() - t0,
+      error: err.name === 'AbortError' ? '请求超时（8s）' : err.message,
+      body: '',
+      headers: {}
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function probePage(url) {
+  if (!url) throw Object.assign(new Error('没有填页面地址'), { code: 'INPUT' });
+  const r = await probeHttp({ method: 'GET', url });
+  const html = r.body || '';
+  const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [, ''])[1].trim();
+  const scripts = (html.match(/<script/gi) || []).length;
+  const brokenAssets = [];
+  for (const m of html.matchAll(/(?:src|href)="([^"]+\.(?:js|css))"/gi)) {
+    const p = m[1];
+    if (/^(https?:)?\/\//.test(p) || p.startsWith('data:')) continue;
+    try {
+      const abs = new URL(p, url).toString();
+      const head = await probeHttp({ method: 'GET', url: abs });
+      if (!head.ok) brokenAssets.push(`${p} → ${head.status || head.error}`);
+    } catch {
+      /* 忽略单个资源失败 */
+    }
+    if (brokenAssets.length >= 4) break;
+  }
+  return { ...r, title, scripts, brokenAssets };
+}
+
+/* ---------------------------------------------------- 环境窗口的产物格式 */
+
+function envArtifact(node, task, lines, violations) {
+  return [
+    `# ${node.data.name} 采集报告`,
+    '',
+    '## 任务',
+    task,
+    '',
+    '## 产物',
+    ...lines.map((l) => `- ${l}`),
+    '',
+    '## 违规',
+    ...(violations.length ? violations.map((v) => `- ${v}`) : ['- 无'])
+  ].join('\n');
+}
+
+async function execEnvNode(node, run, inputs, log) {
+  const d = node.data || {};
+
+  if (node.type === 'browser') {
+    const url = d.url || 'http://127.0.0.1:7792/';
+    log(`抓取 ${url}`);
+    const r = await probePage(url);
+    const lines = [
+      `地址：${url}`,
+      `状态：${r.status || r.error || '无响应'}`,
+      `耗时：${r.ms}ms`,
+      `标题：${r.title || '（没有 title）'}`,
+      `外链脚本与样式：${r.scripts} 个`
+    ];
+    const violations = [];
+    if (!r.ok) violations.push(`页面没起来：${r.status || r.error}`);
+    if (!r.title) violations.push('缺少 <title>，页面结构不完整');
+    for (const b of r.brokenAssets || []) violations.push(`资源 404：${b}`);
+    const text = envArtifact(node, `检查前端页面 ${url}`, lines, violations);
+    return { outputs: { artifact: text }, summary: r.ok ? `页面 ${r.status} · ${r.ms}ms` : `页面异常：${r.status || r.error}` };
+  }
+
+  if (node.type === 'db') {
+    const file = d.dbPath || './dev.db';
+    const sql = (d.sql || '').trim() || 'SELECT * FROM orders ORDER BY id LIMIT 10';
+    log(`在 ${file} 上执行：${sql.slice(0, 60)}`);
+    const tables = await dbTables(file);
+    const q = await dbQuery(sql, file);
+    const violations = [];
+    if (!tables.length) violations.push(`${file} 里没有任何表`);
+    if (!q.rows.length) violations.push('查询没有返回行，可能过滤条件写错了');
+    const lines = [
+      `库文件：${file}`,
+      `表：${tables.map((t) => `${t.name}(${t.rows})`).join('、') || '无'}`,
+      `语句：${sql.split('\n')[0].slice(0, 80)}`,
+      `返回：${q.rows.length} 行 · ${q.columns.length} 列 · ${q.ms}ms`,
+      `列：${q.columns.join(', ')}`
+    ];
+    const text = envArtifact(node, `核对数据库 ${file}`, lines, violations);
+    return { outputs: { artifact: text }, summary: `${q.rows.length} 行 · ${tables.length} 张表` };
+  }
+
+  if (node.type === 'api') {
+    const url = d.url || 'http://127.0.0.1:7792/api/graph';
+    const method = d.method || 'GET';
+    log(`${method} ${url}`);
+    const r = await probeHttp({ method, url, body: d.body });
+    const lines = [
+      `${method} ${url}`,
+      `状态：${r.status || r.error || '无响应'}`,
+      `耗时：${r.ms}ms`,
+      `大小：${r.bytes} B`,
+      `content-type：${r.headers['content-type'] || '未声明'}`
+    ];
+    const violations = [];
+    if (!r.ok) violations.push(`接口异常：${r.status || r.error}`);
+    if (r.ok && r.body && !r.json) violations.push('返回不是合法 JSON');
+    if (r.ms > 1200) violations.push(`响应偏慢：${r.ms}ms`);
+    const text = envArtifact(node, `验证接口 ${method} ${url}`, lines, violations);
+    return {
+      outputs: { artifact: text },
+      summary: r.ok ? `${r.status} · ${r.ms}ms` : `接口异常：${r.status || r.error}`
+    };
+  }
+
+  throw Object.assign(new Error(`未知环境节点 ${node.type}`), { code: 'TYPE' });
+}
+
+async function execNode(node, run, inputs, log) {
+  const data = node.data || {};
+  const tools = data.tools || [];
+
+  if (node.type === 'browser' || node.type === 'db' || node.type === 'api') {
+    return execEnvNode(node, run, inputs, log);
+  }
+
+  if (node.type === 'entry') {
+    return { outputs: { prompt: data.prompt || '' }, summary: '目标已注入' };
+  }
+
+  if (node.type === 'spec') {
+    return { outputs: { spec: data.text || '' }, summary: '规范已注入' };
+  }
+
+  if (node.type === 'coordinator') {
+    if (!tools.includes('dispatch')) {
+      throw Object.assign(new Error(`${data.name} 没有 dispatch 权限，不能拆解派发`), {
+        code: 'POLICY',
+        tool: 'dispatch'
+      });
+    }
+    const goal = inputs.prompt || '';
+    const targets = graph.nodes.filter((n) => n.type === 'agent');
+    if (targets.length > MAX_FANOUT) log(`派发上限 ${MAX_FANOUT}，已截断`);
+    const task1 = `子任务 A：按 design.md 处理「${goal.slice(0, 40)}」的规范与样式层`;
+    const task2 = `子任务 B：批量执行「${goal.slice(0, 40)}」，留 patch 不提交`;
+    return {
+      outputs: { task1, task2 },
+      summary: `拆成 2 个子任务，派给 ${targets.map((t) => t.data.name).join('、')}`
+    };
+  }
+
+  if (node.type === 'agent') {
+    const task = inputs.prompt || '';
+    if (!task) throw Object.assign(new Error('没有收到 prompt'), { code: 'INPUT' });
+    if (!tools.includes('write')) {
+      throw Object.assign(new Error(`${data.name} 没有 write 权限，无法产出交付物`), {
+        code: 'POLICY',
+        tool: 'write'
+      });
+    }
+    log(`接到任务：${task.slice(0, 60)}`);
+    if (tools.includes('shell')) log('使用 shell：扫描 pages 目录');
+    if (tools.includes('build')) log('使用 build：跑一次构建校验');
+    await sleep(320 + Math.random() * 380);
+    const art = makeArtifact(node, task, inputs.spec);
+    run.artifacts[node.id] = art.text;
+    return {
+      outputs: { artifact: art.text },
+      summary: art.violations.length ? `产出 1 份，带 ${art.violations.length} 条违规` : '产出 1 份，无违规'
+    };
+  }
+
+  if (node.type === 'verify') {
+    if (!tools.includes('verify')) {
+      throw Object.assign(new Error(`${data.name} 没有 verify 权限`), { code: 'POLICY', tool: 'verify' });
+    }
+    const incoming = inputsOf(node);
+    const labelFor = (handle) => {
+      const e = incoming.find((i) => i.targetHandle === handle);
+      return e ? nodeOf(e.source)?.data?.name || e.source : handle;
+    };
+    const items = [
+      ['artifact', inputs.artifact],
+      ['artifact2', inputs.artifact2],
+      ['artifact3', inputs.artifact3]
+    ].filter(([, v]) => v);
+    if (!items.length) throw Object.assign(new Error('没有可验收的产物'), { code: 'INPUT' });
+
+    const spec = inputs.spec || '';
+    const reasons = [];
+    const allText = items.map(([, v]) => v).join('\n');
+
+    for (const [handle, text] of items) {
+      const who = labelFor(handle);
+      if (!text.includes('## 产物')) reasons.push(`${who}：产物缺少「## 产物」段落`);
+      const section = (text.split('## 违规')[1] || '').split('\n## ')[0];
+      const bad = section.split('\n').filter((l) => l.trim().startsWith('- ') && !/无/.test(l));
+      for (const b of bad) reasons.push(`${who}：${b.replace(/^-\s*/, '').slice(0, 58)}`);
+    }
+
+    const required = (spec.match(/^[-·]\s*(.+)$/gm) || []).map((s) => s.replace(/^[-·]\s*/, '').trim());
+    for (const rule of required) {
+      if (!allText.includes(rule.slice(0, 10))) reasons.push(`规范未落实：${rule.slice(0, 42)}`);
+    }
+
+    await sleep(260);
+    const unique = [...new Set(reasons)];
+    return {
+      outputs: { verdict: unique.length ? `不通过（${unique.length} 条）` : '通过' },
+      summary: unique.length ? `不通过，${unique.length} 条待修` : '全部规则通过',
+      verdictPass: unique.length === 0,
+      reasons: unique
+    };
+  }
+
+  throw Object.assign(new Error(`未知节点类型 ${node.type}`), { code: 'TYPE' });
+}
+
+async function runGraph(rootId) {
+  if (running) return { ok: false, message: '已有一次运行在进行' };
+  const root = nodeOf(rootId);
+  if (!root) return { ok: false, message: '入口节点不存在' };
+
+  const run = {
+    id: uid(),
+    root: rootId,
+    startedAt: Date.now(),
+    status: 'running',
+    steps: {},
+    artifacts: {},
+    verdict: null
+  };
+  running = run;
+  runs.unshift(run);
+  if (runs.length > 20) runs.pop();
+  await mkdir(join(RUNS, run.id), { recursive: true }).catch(() => {});
+
+  emit({ type: 'run-start', runId: run.id, root: rootId, at: nowLabel() });
+
+  const execSet = reachableFrom(rootId);
+  const order = topoOrder(execSet);
+  const blocked = new Set();
+  const values = {};
+  let cachedCount = 0;
+
+  for (const id of order) {
+    const node = nodeOf(id);
+    const incoming = inputsOf(node);
+    const inputs = {};
+    let inputHash = '';
+    let blockedReason = null;
+
+    for (const edge of incoming) {
+      if (blocked.has(edge.source)) {
+        blockedReason = `上游 ${nodeOf(edge.source)?.data?.name || edge.source} 未产出`;
+        break;
+      }
+      const v = values[edge.source]?.[edge.sourceHandle];
+      if (v !== undefined) inputs[edge.targetHandle] = v;
+      inputHash += `${edge.source}:${edge.sourceHandle}:${v ?? ''}|`;
+    }
+
+    if (!blockedReason) {
+      const miss = missingInputs(node);
+      if (miss.length) blockedReason = `缺少输入：${miss.join('、')}`;
+    }
+
+    if (blockedReason) {
+      blocked.add(id);
+      run.steps[id] = { status: 'blocked', reason: blockedReason };
+      emit({ type: 'node-blocked', runId: run.id, nodeId: id, reason: blockedReason, at: nowLabel() });
+      continue;
+    }
+
+    const key = sha(JSON.stringify({ id, type: node.type, data: node.data, inputHash }));
+    if (cache.has(key)) {
+      const hit = cache.get(key);
+      values[id] = hit.values;
+      run.steps[id] = { status: 'cached', summary: hit.summary };
+      cachedCount += 1;
+      emit({ type: 'node-cached', runId: run.id, nodeId: id, summary: hit.summary, at: nowLabel() });
+      continue;
+    }
+
+    run.steps[id] = { status: 'running' };
+    emit({ type: 'node-start', runId: run.id, nodeId: id, at: nowLabel() });
+
+    const log = (text) => emit({ type: 'node-log', runId: run.id, nodeId: id, text, at: nowLabel() });
+
+    try {
+      const result = await execNode(node, run, inputs, log);
+      values[id] = result.outputs;
+      cache.set(key, { values: result.outputs, summary: result.summary });
+      run.steps[id] = {
+        status: 'ok',
+        summary: result.summary,
+        reasons: result.reasons,
+        pass: result.verdictPass
+      };
+      if (node.type === 'verify') run.verdict = result.verdictPass ? 'pass' : 'fail';
+      emit({
+        type: 'node-done',
+        runId: run.id,
+        nodeId: id,
+        summary: result.summary,
+        reasons: result.reasons,
+        pass: result.verdictPass,
+        artifact: result.outputs?.artifact,
+        at: nowLabel()
+      });
+    } catch (err) {
+      blocked.add(id);
+      run.steps[id] = { status: 'fail', reason: err.message, code: err.code, tool: err.tool };
+      emit({
+        type: err.code === 'POLICY' ? 'node-denied' : 'node-fail',
+        runId: run.id,
+        nodeId: id,
+        reason: err.message,
+        tool: err.tool,
+        at: nowLabel()
+      });
+    }
+  }
+
+  run.status = blocked.size ? 'failed' : 'done';
+  run.endedAt = Date.now();
+  running = null;
+  emit({
+    type: 'run-done',
+    runId: run.id,
+    status: run.status,
+    verdict: run.verdict,
+    cached: cachedCount,
+    total: order.length,
+    ms: run.endedAt - run.startedAt,
+    at: nowLabel()
+  });
+  return { ok: true, runId: run.id };
+}
+
+/* ------------------------------------------------------------------ HTTP */
+
+function json(res, obj, code = 200) {
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+
+async function readBody(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  if (!chunks.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    return {};
+  }
+}
+
+async function saveGraph() {
+  await writeFile(GRAPH_FILE, JSON.stringify(graph, null, 2), 'utf8');
+}
+
+async function serveFrom(res, base, rel) {
+  const file = join(base, normalize(rel).replace(/^(\.\.[/\\])+/, ''));
+  try {
+    const buf = await readFile(file);
+    res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' });
+    res.end(buf);
+  } catch {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('404');
+  }
+}
+
+async function serveStatic(res, pathname) {
+  if (pathname === '/' || pathname === '/index.html') return serveFrom(res, DIST, 'index.html');
+  try {
+    await readFile(join(DIST, normalize(pathname).replace(/^(\.\.[/\\])+/, '')));
+  } catch {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('前端还没构建：先在 agent-graph 目录跑 npm run build');
+    return;
+  }
+  return serveFrom(res, DIST, pathname);
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const p = url.pathname;
+
+  if (p === '/api/events') {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no'
+    });
+    res.write(': connected\n\n');
+    clients.add(res);
+    const ping = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        /* noop */
+      }
+    }, 25000);
+    req.on('close', () => {
+      clearInterval(ping);
+      clients.delete(res);
+    });
+    return;
+  }
+
+  if (p === '/api/graph') {
+    if (req.method === 'GET') {
+      return json(res, {
+        graph,
+        ports: PORTS,
+        portTypes: PORT_TYPES,
+        tools: TOOLS,
+        cacheSize: cache.size,
+        running: running ? running.id : null
+      });
+    }
+    const body = await readBody(req);
+    if (body.nodes) graph.nodes = body.nodes;
+    if (body.edges) graph.edges = body.edges;
+    if (body.entry) graph.entry = body.entry;
+    await saveGraph();
+    return json(res, { ok: true });
+  }
+
+  if (p === '/api/connect' && req.method === 'POST') {
+    const body = await readBody(req);
+    const verdict = checkEdge(body);
+    if (!verdict.ok) return json(res, verdict, 400);
+    const target = nodeOf(body.target);
+    const tp = portDef(target, body.targetHandle, 'in');
+    const existing = graph.edges.find((e) => e.target === body.target && e.targetHandle === body.targetHandle);
+    if (existing && !tp.optional) {
+      return json(res, { ok: false, code: 'OCCUPIED', message: '这个输入端口已经被占用' }, 400);
+    }
+    if (existing) graph.edges = graph.edges.filter((e) => e.id !== existing.id);
+    const edge = { id: `e${uid()}`, ...body };
+    graph.edges.push(edge);
+    await saveGraph();
+    return json(res, { ok: true, edge });
+  }
+
+  if (p === '/api/edge' && req.method === 'DELETE') {
+    const id = url.searchParams.get('id');
+    graph.edges = graph.edges.filter((e) => e.id !== id);
+    await saveGraph();
+    return json(res, { ok: true });
+  }
+
+  if (p === '/api/node' && req.method === 'PATCH') {
+    const body = await readBody(req);
+    const node = nodeOf(body.id);
+    if (!node) return json(res, { ok: false, message: '节点不存在' }, 404);
+    node.data = { ...node.data, ...(body.data || {}) };
+    await saveGraph();
+    return json(res, { ok: true, node });
+  }
+
+  if (p === '/api/add' && req.method === 'POST') {
+    const body = await readBody(req);
+    const type = body.type;
+    if (!PORTS[type]) return json(res, { ok: false, message: `未知节点类型 ${type}` }, 400);
+    const node = {
+      id: `n_${uid()}`,
+      type,
+      position: { x: Math.round(body.x ?? 200), y: Math.round(body.y ?? 200) },
+      ...(DEFAULT_SIZE[type] ? DEFAULT_SIZE[type] : {}),
+      data: { ...DEFAULTS[type] }
+    };
+    graph.nodes.push(node);
+    await saveGraph();
+    return json(res, { ok: true, node });
+  }
+
+  if (p === '/api/node' && req.method === 'DELETE') {
+    const id = url.searchParams.get('id');
+    graph.nodes = graph.nodes.filter((n) => n.id !== id);
+    graph.edges = graph.edges.filter((e) => e.source !== id && e.target !== id);
+    if (graph.entry === id) graph.entry = graph.nodes[0]?.id || null;
+    await saveGraph();
+    return json(res, { ok: true });
+  }
+
+  if (p === '/api/entry' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (!nodeOf(body.id)) return json(res, { ok: false }, 404);
+    graph.entry = body.id;
+    await saveGraph();
+    return json(res, { ok: true });
+  }
+
+  if (p === '/api/validate') {
+    const issues = [];
+    for (const n of graph.nodes) {
+      const miss = missingInputs(n);
+      if (miss.length) issues.push({ nodeId: n.id, code: 'MISSING_INPUT', message: `缺少输入：${miss.join('、')}` });
+    }
+    if (hasCycle(graph.nodes, graph.edges)) issues.push({ code: 'CYCLE', message: '图里有环' });
+    return json(res, { ok: issues.length === 0, issues });
+  }
+
+  if (p === '/api/run' && req.method === 'POST') {
+    const body = await readBody(req);
+    const from = body.from || graph.entry;
+    const result = await runGraph(from);
+    return json(res, result, result.ok ? 200 : 400);
+  }
+
+  if (p === '/api/db/tables') {
+    try {
+      const tables = await dbTables(url.searchParams.get('file'));
+      return json(res, { ok: true, file: dbFile(url.searchParams.get('file')), tables });
+    } catch (err) {
+      return json(res, { ok: false, message: `打不开库：${err.message}` }, 400);
+    }
+  }
+
+  if (p === '/api/db/query' && req.method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const result = await dbQuery(body.sql, body.file);
+      return json(res, { ok: true, ...result });
+    } catch (err) {
+      return json(res, { ok: false, message: err.message, code: err.code }, 400);
+    }
+  }
+
+  if (p === '/api/probe' && req.method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const result = await probeHttp(body);
+      return json(res, { ok: true, ...result });
+    } catch (err) {
+      return json(res, { ok: false, message: err.message }, 400);
+    }
+  }
+
+  if (p === '/api/cache' && req.method === 'DELETE') {
+    cache.clear();
+    return json(res, { ok: true });
+  }
+
+  if (p.startsWith('/api/')) return json(res, { error: 'not found' }, 404);
+  if (p === '/demo' || p.startsWith('/demo/')) {
+    const rel = p.replace(/^\/demo\/?/, '') || 'index.html';
+    return serveFrom(res, join(ROOT, 'demo'), rel);
+  }
+  return serveStatic(res, p);
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`Agent Graph 服务已启动  http://127.0.0.1:${PORT}`);
+});

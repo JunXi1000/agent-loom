@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Atelier Studio · 控制台</title>
+<link rel="stylesheet" href="./app.css" />
+</head>
+<body>
+<aside class="side">
+  <div class="logo"><span class="m"></span>Atelier</div>
+  <nav>
+    <a class="on">总览</a>
+    <a>订单</a>
+    <a>商品</a>
+    <a>客户</a>
+    <a>组件库</a>
+  </nav>
+  <div class="side-foot">
+    <span class="avatar">陈</span>
+    <div>
+      <b>陈默</b>
+      <i>工作室管理员</i>
+    </div>
+  </div>
+</aside>
+
+<main>
+  <header class="top">
+    <div>
+      <h1>总览</h1>
+      <p>最近 30 天的经营情况</p>
+    </div>
+    <div class="actions">
+      <button class="ghost">导出</button>
+      <button class="solid">新建订单</button>
+    </div>
+  </header>
+
+  <section class="stats">
+    <div class="card">
+      <span class="k">成交额</span>
+      <strong>¥184,320</strong>
+      <span class="delta up">+12.4%</span>
+    </div>
+    <div class="card">
+      <span class="k">订单数</span>
+      <strong>1,284</strong>
+      <span class="delta up">+6.1%</span>
+    </div>
+    <div class="card">
+      <span class="k">退款</span>
+      <strong>18</strong>
+      <span class="delta down">-2.3%</span>
+    </div>
+    <div class="card">
+      <span class="k">客单价</span>
+      <strong>¥143.5</strong>
+      <span class="delta up">+4.8%</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>最近订单</h2>
+      <span class="tag">实时</span>
+    </div>
+    <table>
+      <thead>
+        <tr><th>订单号</th><th>客户</th><th>商品</th><th>金额</th><th>状态</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>#40821</td><td>林一</td><td>无限画布引擎</td><td>¥199.00</td><td><span class="badge paid">已支付</span></td></tr>
+        <tr><td>#40820</td><td>周鹤</td><td>颜色令牌集</td><td>¥49.00</td><td><span class="badge paid">已支付</span></td></tr>
+        <tr><td>#40819</td><td>苏晚</td><td>表格虚拟滚动</td><td>¥159.00</td><td><span class="badge pending">待支付</span></td></tr>
+        <tr><td>#40818</td><td>赵野</td><td>侧边栏组件</td><td>¥99.00</td><td><span class="badge refund">已退款</span></td></tr>
+        <tr><td>#40817</td><td>吴起</td><td>图标包</td><td>¥29.00</td><td><span class="badge paid">已支付</span></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>组件规范</h2><span class="tag">design.md v3</span></div>
+    <div class="tokens">
+      <div class="tk"><i style="background:#101216"></i>bg / #101216</div>
+      <div class="tk"><i style="background:#e9ecf1"></i>text / #e9ecf1</div>
+      <div class="tk"><i style="background:#6aa6ff"></i>accent / #6aa6ff</div>
+      <div class="tk"><i style="background:#4ed3c0"></i>ok / #4ed3c0</div>
+    </div>
+  </section>
+</main>
+</body>
+</html>

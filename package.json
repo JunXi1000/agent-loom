@@ -1,0 +1,29 @@
+{
+  "name": "agent-loom",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "concurrently -k -n api,web -c yellow,cyan \"node server.mjs\" \"vite\"",
+    "server": "node server.mjs",
+    "build": "vite build",
+    "preview": "vite preview",
+    "seed": "node scripts/seed-db.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@xyflow/react": "^12.3.6",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.0",
+    "vite": "^5.4.11"
+  },
+  "description": "多 Agent 节点画布：把 Agent、数据库、页面、接口放进同一张可执行的数据流图里",
+  "engines": {
+    "node": ">=22"
+  }
+}
