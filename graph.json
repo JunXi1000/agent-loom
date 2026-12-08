@@ -122,8 +122,10 @@
       "data": {
         "name": "数据库",
         "role": "只读 · SQLite",
-        "dbPath": "./dev.db",
-        "sql": "SELECT id, user_id, amount_cents, status FROM orders ORDER BY id DESC LIMIT 12"
+        "sql": "SELECT id, user_id, amount_cents, status FROM orders ORDER BY id DESC LIMIT 12",
+        "resourceId": "r_kqf6mk",
+        "resourceName": "本地 dev.db",
+        "resourceKind": "db"
       }
     },
     {

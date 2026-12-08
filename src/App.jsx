@@ -22,6 +22,7 @@ import RunLog from './panels/RunLog.jsx';
 import Menu from './panels/Menu.jsx';
 import NodeSearch from './panels/NodeSearch.jsx';
 import Batch from './panels/Batch.jsx';
+import Resources, { DND_KEY } from './panels/Resources.jsx';
 import { PORTS, PORT_TYPES, checkConnection, portType } from './lib/ports.js';
 import { pairsBetween, bestPair, inPorts, outPorts } from './lib/link.js';
 
@@ -129,6 +130,8 @@ function Flow() {
   const [linking, setLinking] = useState(null); // 正在拖线：{ nodeId, id, type }
   const [search, setSearch] = useState(null); // 就地搜索：{ x, y, from }
   const [selection, setSelection] = useState([]); // 多选（Alt 框选）的节点 id
+  const [resCollapsed, setResCollapsed] = useState(false); // 左侧资源栏收起
+  const [dropReady, setDropReady] = useState(false); // 资源正被拖到画布上方
   const hoverRef = useRef(null);
 
   const nodesRef = useRef(nodes);
@@ -653,7 +656,7 @@ function Flow() {
   }, [flash]);
 
   const addNode = useCallback(
-    async (type, label, at) => {
+    async (type, label, at, data) => {
       const p = at || rf.screenToFlowPosition({
         x: window.innerWidth * 0.45,
         y: window.innerHeight * 0.4
@@ -662,7 +665,7 @@ function Flow() {
         await fetch('/api/add', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ type, x: p.x, y: p.y })
+          body: JSON.stringify({ type, x: p.x, y: p.y, ...(data ? { data } : {}) })
         })
       ).json();
       if (!r.ok) {
@@ -674,6 +677,33 @@ function Flow() {
       return r.node;
     },
     [flash, rf]
+  );
+
+  // 把资源从左侧栏拖进画布：建一个对应类型的节点，顺手把 resourceId 绑上。
+  // 这才是「资源层」和「画布层」真正的接线口——节点不存连接串，只存引用。
+  const dropResource = useCallback(
+    async (e) => {
+      setDropReady(false);
+      const raw = e.dataTransfer.getData(DND_KEY);
+      if (!raw) return;
+      e.preventDefault();
+      let res;
+      try {
+        res = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (!res?.id || !res?.nodeType) return;
+      const p = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      const node = await addNode(res.nodeType, res.name, p, {
+        name: res.name,
+        resourceId: res.id,
+        resourceName: res.name,
+        resourceKind: res.kind
+      });
+      if (node) flash(`已建「${res.name}」，绑上了这个资源`);
+    },
+    [addNode, flash, rf]
   );
 
   // 搜索面板里选「新建」：建在该处，顺手接上刚才那条线
@@ -1064,11 +1094,27 @@ function Flow() {
         </header>
 
         <div className="main">
+          <Resources
+            collapsed={resCollapsed}
+            onToggle={() => setResCollapsed((c) => !c)}
+            onDropResource={() => setDropReady(false)}
+          />
           <div
             className="flow"
             ref={flowRef}
             data-running={running ? '1' : '0'}
             data-multi={pickedNodes.length > 1 ? '1' : '0'}
+            data-drop={dropReady ? '1' : '0'}
+            onDragOver={(e) => {
+              if (!e.dataTransfer.types.includes(DND_KEY)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (!dropReady) setDropReady(true);
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget)) setDropReady(false);
+            }}
+            onDrop={dropResource}
           >
             <ReactFlow
               nodes={flowNodes}

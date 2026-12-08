@@ -4,6 +4,19 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join, dirname, normalize, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import {
+  KINDS,
+  listResources,
+  getResource,
+  createResource,
+  updateResource,
+  removeResource,
+  referencesOf,
+  testResource,
+  testAll,
+  resolved
+} from './lib/resources.mjs';
+import { secretsState } from './lib/secrets.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const DIST = join(ROOT, 'dist');
@@ -161,6 +174,37 @@ function emit(evt) {
 
 const nodeOf = (id) => graph.nodes.find((n) => n.id === id);
 const nodeOfByName = (name) => graph.nodes.find((n) => n.data?.name === name || n.id === name);
+
+/** 节点引用了资源，就用资源的真实配置（含凭证）；没引用才看节点自己填的字段。
+ *  这条规则只活在服务端——前端永远拿不到解密后的值。 */
+function nodeResource(data) {
+  if (!data?.resourceId) return null;
+  const raw = getResource(data.resourceId);
+  if (!raw) return null;
+  return { raw, cfg: resolved(raw) };
+}
+
+/** 资源指纹：绑了资源的节点，资源一改缓存就得失效。
+ *  否则把库文件从 A 换到 B，节点 data 一个字没变，缓存照样命中，跑出来还是旧结果。 */
+function resourceFingerprint(data) {
+  if (!data?.resourceId) return '';
+  const r = getResource(data.resourceId);
+  if (!r) return 'missing';
+  return sha(JSON.stringify({ k: r.kind, c: r.config }));
+}
+
+/** 绑了资源就把节点上跟它重复的字段删掉。
+ *  否则节点里躺着一个 dbPath、执行时却用资源的，改了半天没反应，是最难查的那类 bug。 */
+function dropResourceOwnedFields(data) {
+  if (!data?.resourceId) return data;
+  const r = getResource(data.resourceId);
+  if (!r) return data;
+  const owned = r.kind === 'db' ? ['dbPath'] : r.kind === 'repo' ? ['cwd'] : [];
+  if (!owned.length) return data;
+  const out = { ...data };
+  for (const k of owned) delete out[k];
+  return out;
+}
 
 function portsOf(node) {
   return PORTS[node.type] || { in: [], out: [] };
@@ -998,9 +1042,13 @@ async function execCliNode(node, run, inputs, log) {
   let tail = '';
   let lastFlush = 0;
   let chars = 0;
+  // 绑了仓库资源就在仓库目录里跑；这比让用户手填 cwd 靠谱得多
+  const res = nodeResource(d);
+  const cwd = (res?.raw.kind === 'repo' && res.cfg.path) || d.cwd || '.';
+  if (res?.raw.kind === 'repo') log(`工作目录来自资源「${res.raw.name}」：${cwd}`);
   const r = await runCli({
     command,
-    cwd: d.cwd || '.',
+    cwd,
     prompt,
     timeout: d.timeout,
     onChunk: ({ stream, text, total }) => {
@@ -1087,16 +1135,18 @@ async function execEnvNode(node, run, inputs, log) {
   }
 
   if (node.type === 'db') {
-    const file = d.dbPath || './dev.db';
+    // 绑了资源就听资源的（库文件、驱动都在资源里），没绑才用节点自己那格
+    const res = nodeResource(d);
+    const file = res?.cfg?.file || d.dbPath || './dev.db';
     const sql = (d.sql || '').trim() || 'SELECT * FROM orders ORDER BY id LIMIT 10';
-    log(`在 ${file} 上执行：${sql.slice(0, 60)}`);
+    log(`在 ${res ? `资源「${res.raw.name}」的 ` : ''}${file} 上执行：${sql.slice(0, 60)}`);
     const tables = await dbTables(file);
     const q = await dbQuery(sql, file);
     const violations = [];
     if (!tables.length) violations.push(`${file} 里没有任何表`);
     if (!q.rows.length) violations.push('查询没有返回行，可能过滤条件写错了');
     const lines = [
-      `库文件：${file}`,
+      `库文件：${file}${res ? `（来自资源「${res.raw.name}」）` : ''}`,
       `表：${tables.map((t) => `${t.name}(${t.rows})`).join('、') || '无'}`,
       `语句：${sql.split('\n')[0].slice(0, 80)}`,
       `返回：${q.rows.length} 行 · ${q.columns.length} 列 · ${q.ms}ms`,
@@ -1310,7 +1360,9 @@ async function runGraph(rootId) {
       continue;
     }
 
-    const key = sha(JSON.stringify({ id, type: node.type, data: node.data, inputHash }));
+    const key = sha(
+      JSON.stringify({ id, type: node.type, data: node.data, inputHash, res: resourceFingerprint(node.data) })
+    );
     if (cache.has(key)) {
       const hit = cache.get(key);
       values[id] = hit.values;
@@ -1511,7 +1563,7 @@ const server = createServer(async (req, res) => {
       if (item.data) {
         const d = { ...item.data };
         for (const k of ['status', 'summary', 'verdict', 'depth']) delete d[k];
-        node.data = { ...node.data, ...d };
+        node.data = dropResourceOwnedFields({ ...node.data, ...d });
       }
       done.push(node.id);
     }
@@ -1561,7 +1613,7 @@ const server = createServer(async (req, res) => {
     const body = await readBody(req);
     const node = nodeOf(body.id);
     if (!node) return json(res, { ok: false, message: '节点不存在' }, 404);
-    node.data = { ...node.data, ...(body.data || {}) };
+    node.data = dropResourceOwnedFields({ ...node.data, ...(body.data || {}) });
     await saveGraph();
     return json(res, { ok: true, node });
   }
@@ -1571,7 +1623,7 @@ const server = createServer(async (req, res) => {
     const type = body.type;
     if (!PORTS[type]) return json(res, { ok: false, message: `未知节点类型 ${type}` }, 400);
     // 复制节点时会把原节点的配置带过来；运行态字段不能落盘
-    const data = { ...(DEFAULTS[type] || {}), ...(body.data || {}) };
+    const data = dropResourceOwnedFields({ ...(DEFAULTS[type] || {}), ...(body.data || {}) });
     for (const k of ['status', 'summary', 'verdict', 'isEntry', 'depth']) delete data[k];
     const node = {
       id: `n_${uid()}`,
@@ -1609,6 +1661,14 @@ const server = createServer(async (req, res) => {
     for (const n of graph.nodes) {
       const miss = missingInputs(n);
       if (miss.length) issues.push({ nodeId: n.id, code: 'MISSING_INPUT', message: `缺少输入：${miss.join('、')}` });
+      // 资源被删了但节点还指着它——执行时才发现就太晚了，校验时就该看见
+      if (n.data?.resourceId && !getResource(n.data.resourceId)) {
+        issues.push({
+          nodeId: n.id,
+          code: 'MISSING_RESOURCE',
+          message: `引用的资源已不存在（${n.data.resourceName || n.data.resourceId}）`
+        });
+      }
     }
     if (hasCycle(graph.nodes, graph.edges)) issues.push({ code: 'CYCLE', message: '图里有环' });
     return json(res, { ok: issues.length === 0, issues });
@@ -1648,6 +1708,74 @@ const server = createServer(async (req, res) => {
     } catch (err) {
       return json(res, { ok: false, message: err.message }, 400);
     }
+  }
+
+  /* ------------------------------------------------------------ 资源层
+   * 服务器 / 仓库 / 容器 / 数据库 / 云账号。
+   * 列表接口绝不回传凭证，只回传「有没有」和字段名。
+   */
+  if (p === '/api/resources' && req.method === 'GET') {
+    return json(res, { ok: true, resources: listResources(), kinds: KINDS, secrets: secretsState() });
+  }
+
+  if (p === '/api/resources' && req.method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const r = createResource(body);
+      return json(res, { ok: true, resource: r });
+    } catch (err) {
+      return json(res, { ok: false, message: err.message, code: err.code }, 400);
+    }
+  }
+
+  if (p === '/api/resources' && req.method === 'PATCH') {
+    const body = await readBody(req);
+    const id = url.searchParams.get('id') || body.id;
+    try {
+      const r = updateResource(id, body);
+      return json(res, { ok: true, resource: r });
+    } catch (err) {
+      return json(res, { ok: false, message: err.message, code: err.code }, err.code === 'NOT_FOUND' ? 404 : 400);
+    }
+  }
+
+  if (p === '/api/resources' && req.method === 'DELETE') {
+    const id = url.searchParams.get('id');
+    const force = url.searchParams.get('force') === '1';
+    const used = referencesOf(id, graph.nodes);
+    if (used.length && !force) {
+      return json(
+        res,
+        { ok: false, code: 'IN_USE', message: `还有 ${used.length} 个节点在用这个资源`, used },
+        409
+      );
+    }
+    const gone = removeResource(id);
+    return json(res, gone ? { ok: true } : { ok: false, message: '资源不存在' }, gone ? 200 : 404);
+  }
+
+  if (p === '/api/resources/test' && req.method === 'POST') {
+    const body = await readBody(req);
+    try {
+      if (body.all) {
+        const results = await testAll({ dbTables });
+        return json(res, { ok: true, results });
+      }
+      const health = await testResource(body.id, { dbTables });
+      return json(res, { ok: true, health });
+    } catch (err) {
+      return json(res, { ok: false, message: err.message }, err.code === 'NOT_FOUND' ? 404 : 400);
+    }
+  }
+
+  /** 执行器要用真实配置时从这里取（含凭证），前端不需要也拿不到 */
+  if (p === '/api/resources/resolve' && req.method === 'POST') {
+    const body = await readBody(req);
+    const r = getResource(body.id);
+    if (!r) return json(res, { ok: false, message: '资源不存在' }, 404);
+    const cfg = resolved(r);
+    // 只回字段名与长度，值仍然不出服务端
+    return json(res, { ok: true, keys: Object.keys(cfg), kind: r.kind, name: r.name });
   }
 
   if (p === '/api/cache' && req.method === 'DELETE') {

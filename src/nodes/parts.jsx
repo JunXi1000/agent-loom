@@ -52,7 +52,10 @@ export function Head({ data, badge, isEntry }) {
       <span className="nd-dot" />
       <div className="nd-tt">
         <b>{data.name}</b>
-        <i>{data.role}</i>
+        <i title={data.resourceName ? `引用资源：${data.resourceName}` : undefined}>
+          {data.role}
+          {data.resourceName ? <span className="nd-res">· {data.resourceName}</span> : null}
+        </i>
       </div>
       {isEntry && <span className="nd-entry">入口</span>}
       {data.locked && (

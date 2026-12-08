@@ -13,3 +13,9 @@ dist/
 node_modules/
 runs/
 screenshots/
+
+# 资源层：本机配置与加密凭证，绝不进仓库
+# graph.json 里只存 resourceId，所以图本身可以安全分享
+resources.json
+secrets.enc
+secrets.enc.tmp-*

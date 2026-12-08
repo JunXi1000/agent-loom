@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { NodeResizer } from '@xyflow/react';
 import { Head, Foot, Port, NodeEdit } from './parts.jsx';
+import { loadResources } from '../lib/resources.js';
 
 const DEMO_PAGE = 'http://127.0.0.1:7792/demo/';
 
@@ -102,7 +103,29 @@ export function BrowserNode({ id, data, selected }) {
 
 export function DbNode({ id, data, selected }) {
   const patch = useContext(NodeEdit);
-  const file = data.dbPath || './dev.db';
+  // 绑了资源就听资源的：库文件从资源里来，节点上那个 dbPath 已经被服务端剥掉了。
+  // 不这么做的话，资源指到 B 库、节点还显示 A 库的表结构，比报错更难查。
+  const [resFile, setResFile] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    if (!data.resourceId) {
+      setResFile(null);
+      return undefined;
+    }
+    loadResources()
+      .then((d) => {
+        if (!alive) return;
+        const r = (d.resources || []).find((x) => x.id === data.resourceId);
+        setResFile(r?.config?.file || null);
+      })
+      .catch(() => alive && setResFile(null));
+    return () => {
+      alive = false;
+    };
+  }, [data.resourceId]);
+
+  const bound = !!data.resourceId;
+  const file = resFile || data.dbPath || './dev.db';
   const [tables, setTables] = useState([]);
   const [sql, setSql] = useState(data.sql || 'SELECT id, user_id, amount_cents, status FROM orders ORDER BY id DESC LIMIT 12');
   const [res, setRes] = useState(null);
@@ -151,9 +174,10 @@ export function DbNode({ id, data, selected }) {
       <Port dir="out" id="artifact" type="artifact" top={44} />
       <Head data={data} badge="只读库" isEntry={data.isEntry} />
       <div className="env-bar">
-        <span className="env-file" title={file}>
-          {file}
+        <span className={`env-file${bound ? ' env-file-res' : ''}`} title={bound ? `库文件由资源「${data.resourceName}」决定` : file}>
+          {resFile || (bound ? '资源读取中…' : file)}
         </span>
+        {bound && <span className="env-tag">资源</span>}
         <button className="env-btn nodrag" onClick={loadTables} title="刷新表结构">
           刷新
         </button>

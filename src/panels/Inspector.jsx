@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import { TOOLS } from '../lib/ports.js';
+import { loadResources } from '../lib/resources.js';
 
 const TYPE_LABEL = {
   entry: '目标输入',
@@ -13,6 +15,80 @@ const TYPE_LABEL = {
 };
 
 const ENV = ['browser', 'db', 'api'];
+
+// 哪几类节点可以挂资源：由服务端 kinds 里的 nodeType 决定，这里只列节点侧
+const RES_TYPES = ['db', 'api', 'cli'];
+
+/**
+ * 资源选择器。
+ * 节点只存 resourceId —— 库里没有地址、没有密码。
+ * 换环境时改资源一处，图不用动；把图发给别人也不会带走凭证。
+ */
+function ResourcePick({ node, onPatch }) {
+  const [list, setList] = useState(null);
+  const [kinds, setKinds] = useState({});
+
+  useEffect(() => {
+    let alive = true;
+    loadResources()
+      .then((d) => {
+        if (!alive) return;
+        setList(d.resources || []);
+        setKinds(d.kinds || {});
+      })
+      .catch(() => alive && setList([]));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const id = node.data?.resourceId || '';
+  // 只列能被这个节点类型用的资源：数据库节点不该看到 Git 仓库
+  const usable = (list || []).filter((r) => kinds[r.kind]?.nodeType === node.type);
+  const picked = (list || []).find((r) => r.id === id);
+  const absent = id && list && !picked;
+
+  return (
+    <div className="field res-pick">
+      <label>引用的资源</label>
+      <select
+        value={id}
+        disabled={list === null}
+        onChange={(e) => {
+          const r = (list || []).find((x) => x.id === e.target.value);
+          onPatch(node.id, {
+            resourceId: r ? r.id : '',
+            resourceName: r ? r.name : '',
+            resourceKind: r ? r.kind : ''
+          });
+        }}
+      >
+        <option value="">{list === null ? '读取中…' : '不用资源，用节点自己填的'}</option>
+        {usable.map((r) => (
+          <option key={r.id} value={r.id}>
+            {r.name}
+            {r.hasSecret ? ' 🔒' : ''}
+          </option>
+        ))}
+        {absent && <option value={id}>（资源已不存在：{node.data?.resourceName || id}）</option>}
+      </select>
+      {absent && <div className="res-pick-warn">这个资源被删掉了，去左侧资源栏补一个，或者在这里重选。</div>}
+      {picked && (
+        <div className="res-pick-hint">
+          {picked.kind} ·{' '}
+          {picked.health
+            ? picked.health.pending
+              ? picked.health.msg
+              : picked.health.ok
+                ? `上次探测正常（${picked.health.msg}）`
+                : `上次探测不通：${picked.health.msg}`
+            : '还没探测过'}
+        </div>
+      )}
+    </div>
+  );
+}
+
 
 export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact, runStep }) {
   if (!node) {
@@ -44,6 +120,8 @@ export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact
       <div className="sub">
         {TYPE_LABEL[node.type] || node.type} · {d.role || '未填职责'}
       </div>
+
+      {RES_TYPES.includes(node.type) && <ResourcePick node={node} onPatch={onPatch} />}
 
       <div className="kv">
         <span>节点 id</span>
@@ -122,11 +200,15 @@ export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact
           )}
           {node.type === 'db' && (
             <>
-              <input
-                className="ins-input"
-                value={d.dbPath || './dev.db'}
-                onChange={(e) => onPatch(node.id, { dbPath: e.target.value })}
-              />
+              {d.resourceId ? (
+                <div className="ins-bound">库文件由资源「{d.resourceName}」决定，不在节点里改</div>
+              ) : (
+                <input
+                  className="ins-input"
+                  value={d.dbPath || './dev.db'}
+                  onChange={(e) => onPatch(node.id, { dbPath: e.target.value })}
+                />
+              )}
               <textarea rows={3} value={d.sql || ''} onChange={(e) => onPatch(node.id, { sql: e.target.value })} />
             </>
           )}
@@ -210,12 +292,16 @@ export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact
                 value={d.command || ''}
                 onChange={(e) => onPatch(node.id, { command: e.target.value })}
               />
-              <input
-                className="ins-input"
-                placeholder="工作目录，相对 agent-graph 目录"
-                value={d.cwd || '.'}
-                onChange={(e) => onPatch(node.id, { cwd: e.target.value })}
-              />
+              {d.resourceKind === 'repo' ? (
+                <div className="ins-bound">工作目录由仓库资源「{d.resourceName}」决定，不在节点里改</div>
+              ) : (
+                <input
+                  className="ins-input"
+                  placeholder="工作目录，相对 agent-graph 目录"
+                  value={d.cwd || '.'}
+                  onChange={(e) => onPatch(node.id, { cwd: e.target.value })}
+                />
+              )}
               <input
                 className="ins-input"
                 placeholder="超时秒数，默认 180（上限 600）"
