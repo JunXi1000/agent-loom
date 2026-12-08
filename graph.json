@@ -261,11 +261,7 @@
       "source": "n_orch",
       "sourceHandle": "task1",
       "target": "n_wb",
-      "targetHandle": "prompt",
-      "type": "text",
-      "fromHandle": "task1",
-      "replaced": false,
-      "score": 0
+      "targetHandle": "prompt"
     }
   ]
 }

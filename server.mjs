@@ -1489,7 +1489,15 @@ const server = createServer(async (req, res) => {
       return json(res, { ok: false, code: 'OCCUPIED', message: '这个输入端口已经被占用' }, 400);
     }
     if (existing) graph.edges = graph.edges.filter((e) => e.id !== existing.id);
-    const edge = { id: `e${uid()}`, ...body };
+    // 只留四个字段：前端有时会把配对用的临时信息（type/score/fromHandle）一起送过来，
+    // 那些是界面内部的东西，不该沉淀到图定义里
+    const edge = {
+      id: `e${uid()}`,
+      source: body.source,
+      sourceHandle: body.sourceHandle,
+      target: body.target,
+      targetHandle: body.targetHandle
+    };
     graph.edges.push(edge);
     await saveGraph();
     return json(res, { ok: true, edge });

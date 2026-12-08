@@ -20,14 +20,41 @@ import { CliNode } from './nodes/cli.jsx';
 import Inspector from './panels/Inspector.jsx';
 import RunLog from './panels/RunLog.jsx';
 import Menu from './panels/Menu.jsx';
-import { PORTS, PORT_TYPES, checkConnection } from './lib/ports.js';
-import { pairsBetween, canLand, bestPair, inPorts, outPorts } from './lib/link.js';
+import NodeSearch from './panels/NodeSearch.jsx';
+import { PORTS, PORT_TYPES, checkConnection, portType } from './lib/ports.js';
+import { pairsBetween, bestPair, inPorts, outPorts } from './lib/link.js';
 
 const ALL_NODE_TYPES = { ...nodeTypes, browser: BrowserNode, db: DbNode, api: ApiNode, cli: CliNode };
 
-const EDGE_STYLE = {
-  type: 'default',
-  markerEnd: { type: MarkerType.ArrowClosed, width: 13, height: 13, color: 'rgba(255,255,255,0.3)' }
+// 可新建的节点类型：右键菜单、搜索面板共用这一份，改名只改这里
+const NEW_NODES = [
+  { type: 'entry', label: '入口', role: '任务起点' },
+  { type: 'spec', label: '规范', role: '只读常量' },
+  { type: 'coordinator', label: '总控', role: '拆解 · 派发' },
+  { type: 'agent', label: 'Agent', role: '独立执行体' },
+  { type: 'verify', label: '验收', role: '机器判定' },
+  { type: 'browser', label: '页面', role: '真渲染预览' },
+  { type: 'db', label: '数据库', role: '只读 SQL' },
+  { type: 'api', label: '接口', role: '请求 · 响应' },
+  { type: 'cli', label: '终端', role: '本地命令行' }
+];
+
+// 连线配色跟端口类型走：颜色就是数据类型，跟 ComfyUI 一个道理。
+// 这里的色值要和 theme.css 里的 --blue/--amber/--purple/--teal 保持一致。
+const TONE_HEX = {
+  text: '#6aa6ff',
+  spec: '#e6b45c',
+  artifact: '#a78bfa',
+  verdict: '#4ed3c0'
+};
+
+const edgeStyle = (type) => {
+  const c = TONE_HEX[type] || '#7c8492';
+  return {
+    type: 'default',
+    className: `eg t-${type || 'none'}`,
+    markerEnd: { type: MarkerType.ArrowClosed, width: 13, height: 13, color: `${c}cc` }
+  };
 };
 
 const MINIMAP_COLOR = {
@@ -85,6 +112,7 @@ function Flow() {
   const [loaded, setLoaded] = useState(false);
   const [menu, setMenu] = useState(null);
   const [linking, setLinking] = useState(null); // 正在拖线：{ nodeId, id, type }
+  const [search, setSearch] = useState(null); // 就地搜索：{ x, y, from }
   const hoverRef = useRef(null);
 
   const nodesRef = useRef(nodes);
@@ -112,7 +140,7 @@ function Flow() {
         ...(n.width ? { width: n.width, height: n.height } : {}),
         data: { ...n.data, status: 'idle' }
       }));
-      const es = data.graph.edges.map((e) => ({ ...e, ...EDGE_STYLE }));
+      const es = data.graph.edges.map((e) => ({ ...e }));
       setNodes(ns);
       setEdges(es);
       setEntryId(data.graph.entry);
@@ -274,7 +302,7 @@ function Flow() {
 
   const connect = useCallback(
     async (conn, opts = {}) => {
-      const verdict = checkConnection(nodesRef.current, conn);
+      const verdict = opts.skipCheck ? { ok: true } : checkConnection(nodesRef.current, conn);
       if (!verdict.ok) {
         flash(verdict.message);
         return false;
@@ -282,7 +310,13 @@ function Flow() {
       const res = await fetch('/api/connect', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(conn)
+        // 只发连线本身需要的四个字段，配对算法带来的附加信息别外泄
+        body: JSON.stringify({
+          source: conn.source,
+          sourceHandle: conn.sourceHandle,
+          target: conn.target,
+          targetHandle: conn.targetHandle
+        })
       });
       const data = await res.json();
       if (!data.ok) {
@@ -291,7 +325,7 @@ function Flow() {
       }
       setEdges((es) => {
         const filtered = es.filter((e) => !(e.target === conn.target && e.targetHandle === conn.targetHandle));
-        return [...filtered, { ...data.edge, ...EDGE_STYLE }];
+        return [...filtered, data.edge];
       });
       if (opts.announce) {
         const s = nodesRef.current.find((n) => n.id === conn.source);
@@ -329,16 +363,26 @@ function Flow() {
       for (const el of document.querySelectorAll('.react-flow__node')) {
         const id = el.getAttribute('data-id');
         el.classList.remove('lk-ok', 'lk-no', 'lk-hit', 'lk-self');
+        el.querySelectorAll('.ph.ph-live').forEach((h) => h.classList.remove('ph-live'));
         if (!from) continue;
         if (id === from.id) {
           el.classList.add('lk-self');
           continue;
         }
         const target = nodesRef.current.find((n) => n.id === id);
-        if (canLand(from, linking, target, edgesRef.current)) {
-          el.classList.add(hoverRef.current === id ? 'lk-hit' : 'lk-ok');
-        } else {
+        const mine = pairsBetween(from, linking, target, edgesRef.current).filter(
+          (p) => p.fromHandle === linking.id
+        );
+        if (!mine.length) {
           el.classList.add('lk-no');
+          continue;
+        }
+        el.classList.add(hoverRef.current === id ? 'lk-hit' : 'lk-ok');
+        // 把「具体哪个端口能接」标出来，不只是整块节点亮
+        const key = linking.type === 'source' ? 'targetHandle' : 'sourceHandle';
+        for (const p of mine) {
+          const h = el.querySelector(`.ph[data-handleid="${p[key]}"]`);
+          if (h) h.classList.add('ph-live');
         }
       }
     };
@@ -361,6 +405,44 @@ function Flow() {
       paint();
     };
   }, [linking]);
+
+  const dropEdge = useCallback(
+    async (edge, msg) => {
+      await fetch(`/api/edge?id=${edge.id}`, { method: 'DELETE' });
+      setEdges((es) => es.filter((e) => e.id !== edge.id));
+      if (msg) flash(msg);
+    },
+    [flash]
+  );
+
+  const openSearch = useCallback((x, y, from) => {
+    setMenu(null);
+    setSearch({ x, y, from: from || null });
+  }, []);
+
+  // 面板里列什么：手上没线就是全部类型；有线就按这条线的类型筛
+  const searchData = useMemo(() => {
+    if (!search) return { catalog: [], targets: [] };
+    const from = search.from;
+    if (!from) return { catalog: NEW_NODES, targets: [] };
+    const fromNode = nodesRef.current.find((n) => n.id === from.nodeId);
+    if (!fromNode) return { catalog: NEW_NODES, targets: [] };
+    const probe = (type) => ({ id: '__probe', type, position: { x: 0, y: 0 }, data: {} });
+    const catalog = NEW_NODES.filter((c) =>
+      pairsBetween(fromNode, from, probe(c.type), []).some((p) => p.fromHandle === from.id)
+    );
+    const dist = (n) =>
+      Math.abs(n.position.x - fromNode.position.x) + Math.abs(n.position.y - fromNode.position.y);
+    const targets = nodesRef.current
+      .filter((n) => n.id !== fromNode.id)
+      .map((n) => ({
+        node: n,
+        pair: pairsBetween(fromNode, from, n, edgesRef.current).find((p) => p.fromHandle === from.id)
+      }))
+      .filter((t) => t.pair)
+      .sort((a, b) => dist(a.node) - dist(b.node));
+    return { catalog, targets };
+  }, [search]);
 
   const openLinkPicker = useCallback(
     (fromNode, fromHandle, x, y, showAll = false) => {
@@ -478,9 +560,23 @@ function Flow() {
         return;
       }
 
-      // 落在空白处：问你要连谁
+      // 落在空白处：从输入口拖出来 = 断开这条线；从输出口拖出来 = 就地搜节点
       if (!toNode || toNode.id === fromNode.id) {
-        openLinkPicker(fromNode, fromHandle, x, y);
+        if (fromHandle.type === 'target') {
+          const dead = edgesRef.current.find(
+            (e) => e.target === fromNode.id && e.targetHandle === fromHandle.id
+          );
+          if (dead) {
+            dropEdge(dead, `已断开 ${fromNode.data?.name || fromNode.type}.${fromHandle.id}`);
+            return;
+          }
+        }
+        openSearch(x, y, {
+          nodeId: fromNode.id,
+          id: fromHandle.id,
+          type: fromHandle.type,
+          tone: portType(fromNode.type, fromHandle.id, fromHandle.type === 'source' ? 'out' : 'in')
+        });
         return;
       }
 
@@ -492,7 +588,7 @@ function Flow() {
       }
       connect(pair, { announce: true });
     },
-    [connect, flash, openLinkPicker]
+    [connect, dropEdge, flash, openSearch]
   );
 
   const run = useCallback(async (from = entryId) => {
@@ -551,12 +647,32 @@ function Flow() {
       ).json();
       if (!r.ok) {
         flash(r.message || '加不上去');
-        return;
+        return null;
       }
       setNodes((ns) => [...ns, { ...r.node, data: { ...r.node.data, status: 'idle' } }]);
       flash(`已加「${label}」`);
+      return r.node;
     },
     [flash, rf]
+  );
+
+  // 搜索面板里选「新建」：建在该处，顺手接上刚才那条线
+  const createAt = useCallback(
+    async (item, from, at) => {
+      const p = rf.screenToFlowPosition(at);
+      const node = await addNode(item.type, item.label, p);
+      if (!node || !from) return;
+      const fromNode = nodesRef.current.find((n) => n.id === from.nodeId);
+      if (!fromNode) return;
+      const fresh = { id: node.id, type: node.type, position: node.position, data: node.data };
+      const pair = bestPair(fromNode, from, fresh, edgesRef.current);
+      if (!pair) {
+        flash(`「${item.label}」建好了，但这条线接不上：类型对不上`);
+        return;
+      }
+      connect(pair, { announce: true, skipCheck: true });
+    },
+    [addNode, connect, flash, rf]
   );
 
   /* ------------------------------------------------------------ 右键菜单 */
@@ -680,17 +796,10 @@ function Flow() {
       items: [
         {
           title: '在这里新建',
-          chips: [
-            { label: '入口', onClick: () => addNode('entry', '入口', at) },
-            { label: '规范', onClick: () => addNode('spec', '规范', at) },
-            { label: '总控', onClick: () => addNode('coordinator', '总控', at) },
-            { label: 'Agent', onClick: () => addNode('agent', 'Agent', at) },
-            { label: '验收', onClick: () => addNode('verify', '验收', at) },
-            { label: '页面', onClick: () => addNode('browser', '页面', at) },
-            { label: '数据库', onClick: () => addNode('db', '数据库', at) },
-            { label: '接口', onClick: () => addNode('api', '接口', at) },
-            { label: '终端', onClick: () => addNode('cli', '终端', at) }
-          ]
+          chips: NEW_NODES.map((n) => ({
+            label: n.label,
+            onClick: () => addNode(n.type, n.label, at)
+          }))
         },
         '-',
         { label: '校验图', onClick: validate },
@@ -734,13 +843,23 @@ function Flow() {
   useEffect(() => {
     if (!loaded || menuHookDone.current) return;
     const q = new URLSearchParams(window.location.search);
-    const want = q.get('menu') || q.get('link');
+    const want = q.get('menu') || q.get('link') || q.get('search');
     if (!want) return;
     menuHookDone.current = true;
     const x = window.innerWidth * 0.32;
     const y = window.innerHeight * 0.26;
     if (want === 'pane') {
       setMenu(buildPaneMenu(x, y, rf.screenToFlowPosition({ x, y })));
+      return;
+    }
+    if (q.get('search')) {
+      const node = want === '1' ? null : nodesRef.current.find((n) => n.id === want);
+      const out = node ? outPorts(node)[0] : null;
+      openSearch(
+        x,
+        y,
+        node && out ? { nodeId: node.id, id: out.id, type: 'source', tone: out.type } : null
+      );
       return;
     }
     const node = nodesRef.current.find((n) => n.id === want);
@@ -751,9 +870,16 @@ function Flow() {
       return;
     }
     setMenu({ ...buildNodeMenu(node, x, y), startRename: q.has('rename') });
-  }, [buildNodeMenu, buildPaneMenu, loaded, openLinkPicker, rf]);
+  }, [buildNodeMenu, buildPaneMenu, loaded, openLinkPicker, openSearch, rf]);
 
   const selected = useMemo(() => nodes.find((n) => n.id === selectedId) || null, [nodes, selectedId]);
+
+  // 节点类型只在加/删时变，位置变不算——这样拖节点不会重建整批连线
+  const typeSig = nodes.map((n) => `${n.id}:${n.type}`).join('|');
+  const drawnEdges = useMemo(() => {
+    const kinds = new Map(typeSig.split('|').map((s) => s.split(':')));
+    return edges.map((e) => ({ ...e, ...edgeStyle(portType(kinds.get(e.source), e.sourceHandle, 'out')) }));
+  }, [edges, typeSig]);
 
   const linkCount = edges.length;
 
@@ -797,7 +923,7 @@ function Flow() {
           <div className="flow" ref={flowRef} data-running={running ? '1' : '0'}>
             <ReactFlow
               nodes={nodes}
-              edges={edges}
+              edges={drawnEdges}
               nodeTypes={ALL_NODE_TYPES}
               onNodesChange={(changes) => {
                 setNodes((ns) => applyNodeChanges(changes, ns));
@@ -825,7 +951,10 @@ function Flow() {
               isValidConnection={isValidConnection}
               onEdgesDelete={onEdgesDelete}
               onNodeClick={(_, n) => setSelectedId(n.id)}
-              onPaneClick={() => setSelectedId(null)}
+              onPaneClick={(e) => {
+                setSelectedId(null);
+                if (e.detail === 2) openSearch(e.clientX, e.clientY, null);
+              }}
               onNodeContextMenu={nodeMenu}
               onPaneContextMenu={paneMenu}
               onEdgeContextMenu={edgeMenu}
@@ -875,6 +1004,17 @@ function Flow() {
         <RunLog logs={logs} collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />
         {toast && <div className="toast">{toast}</div>}
         {menu && <Menu menu={menu} onClose={closeMenu} />}
+        {search && (
+          <NodeSearch
+            at={{ x: search.x, y: search.y }}
+            from={search.from}
+            catalog={searchData.catalog}
+            targets={searchData.targets}
+            onCreate={(item) => createAt(item, search.from, { x: search.x, y: search.y })}
+            onPair={(pair) => connect(pair, { announce: true })}
+            onClose={() => setSearch(null)}
+          />
+        )}
       </div>
     </NodeEdit.Provider>
   );

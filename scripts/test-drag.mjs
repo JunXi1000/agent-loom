@@ -165,7 +165,8 @@ async function main() {
 
   const edgeCount = async () => (await api('/api/graph')).graph.edges.length;
   const toastText = () => evalJS(`document.querySelector('.toast')?.textContent || ''`);
-  const menuOpen = () => evalJS(`document.querySelector('.menu') ? document.querySelector('.menu-title')?.textContent || '（无标题）' : ''`);
+  const searchOpen = () =>
+    evalJS(`document.querySelector('.ns') ? document.querySelector('.ns-input')?.placeholder || '（无占位）' : ''`);
   const closeMenu = () => evalJS(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
 
   /* 用例 1：从端口拖到目标节点身上松手 → 自己挑端口 */
@@ -187,9 +188,9 @@ async function main() {
   if (!blank) throw new Error('找不到空白处');
   if (!fromArt) throw new Error('找不到 DeepSeek Harness 的产物口');
   await dragTo(fromArt, blank);
-  const title = await menuOpen();
-  const ok2 = !!title && title.includes('连到');
-  console.log(`  ${ok2 ? 'ok  ' : 'FAIL'} 弹出选择面板：${title || '（没弹）'}`);
+  const ph = await searchOpen();
+  const ok2 = !!ph && ph.includes('产物');
+  console.log(`  ${ok2 ? 'ok  ' : 'FAIL'} 弹出就地搜索：${ph || '（没弹）'}`);
   const ok2b = (await edgeCount()) === before2;
   console.log(`  ${ok2b ? 'ok  ' : 'FAIL'} 没有擅自连线（边数 ${before2} → ${await edgeCount()}）`);
   await closeMenu();
