@@ -1,13 +1,13 @@
 # Loom · 织机
 
-> 把多个 Agent、一个数据库、一个页面预览、一个接口测试，放进**同一张可执行的数据流图**里。
+> 把多个 Agent、一个数据库、一个页面预览、一个接口测试、一个终端，放进**同一张可执行的数据流图**里。
 
 不是又一个 Agent 聊天壳。Loom 的每个节点都是一件真实存在的东西——一个 Agent、一张表、一个正在渲染的网页、一个待验证的接口。你连好线，它按图执行；你点开某个窗口，直接在里面干活。
 
 ```
 入口 → 总控 → ┬ WorkBuddy   ─┐
               └ DSH         ─┴→ 验收
-数据库 / 页面 / 接口 ───────────┘
+数据库 / 页面 / 接口 / 终端 ────┘
 ```
 
 ---
@@ -27,7 +27,7 @@
 
 ---
 
-## 四类窗口
+## 五类窗口
 
 节点不是示意图，是真的能操作的东西。
 
@@ -45,6 +45,19 @@
 | **数据库** | 连 SQLite，表清单带行数，点表名填 SQL，`Ctrl+Enter` 执行，结果网格显示 | 表结构、行数、慢查询判断 |
 | **页面** | 真 iframe 渲染，带地址栏可跳转，可外开 | 状态码、耗时、`<title>`、断链资源 |
 | **接口** | 方法 + URL + body，服务端代理避开 CORS，格式化 JSON | 非 2xx、非 JSON、响应超 1.2s 记为违规 |
+| **终端** | 在服务端 spawn 一条本地命令（`claude -p` / `codex exec` / 任意命令），输出逐块贴到窗口里，随时能停 | 退出码、耗时、stdout 末尾；非零退出与超时记为违规 |
+
+### CLI 终端窗口
+
+CLI 型 Agent（Claude Code、Codex、Gemini CLI、任意本地脚本）没法走 HTTP，只能起进程。这个节点就是它们的入口：
+
+- 命令里写 `{{prompt}}`，上游文本就拼进去；不写，提示词走 stdin（省掉一层 shell 引号转义）
+- 窗口上有预设芯片，本机装没装一眼能看出来（点一下填命令）
+- 输出是 NDJSON 流，边跑边贴；「停止」杀的是**进程树**，Windows 上 `taskkill /T`，不留孙进程
+- 跑图时它把输出整理成标准产物（`## 产物` / `## 违规`），非零退出码直接判违规
+
+一句诚实话：**这里没有 PTY**。直接敲 `claude` 进交互式 REPL 是不行的——那是 TUI，要 terminal emulation。能用的是 `claude -p`、`codex exec` 这类一次性命令，而这恰好也是流水线需要的形式。
+
 
 ### 验收节点
 同时接多份产物，逐份检查 `## 产物` / `## 违规` 段落，并对照 `spec` 节点里的规范条目逐条核对。判定要么过，要么给出具体待修条目——**不做"我觉得还行"这种判定**。
@@ -78,7 +91,7 @@ npm run dev       # 前端 5173，API 走 7792 代理
 
 ## 上手路径
 
-1. **先看**：首屏对准的是设计流程那一簇（入口 → 总控 → 两个 Agent → 验收）。滚轮往下，是三个环境窗口和「环境体检」节点。
+1. **先看**：首屏对准的是设计流程那一簇（入口 → 总控 → 两个 Agent → 验收）。滚轮往下，是四个环境窗口（数据库 / 页面 / 接口 / 终端）和「环境体检」节点。
 2. **先跑**：点右上角「运行」。虚线会把执行中的边走一遍，节点依次亮起。
 3. **再改**：把 DSH 的 `strict` 关掉，再跑一次——它和验收会重跑，其余命中缓存。这是节点级缓存最直观的样子。
 4. **拆权限**：在检查器里把 WorkBuddy 的 `tools` 改成只剩 `read`，再跑。服务端会直接拒绝，理由写在节点上：`没有 write 权限，无法产出交付物`。
@@ -89,6 +102,7 @@ npm run dev       # 前端 5173，API 走 7792 代理
 ```bash
 npm run smoke                              # 跑主流程
 FROM=n_health node scripts/smoke.mjs       # 只跑环境窗口那一簇
+node scripts/smoke-cli.mjs                 # 终端窗口的四类用例：喂词 / 非零退出 / 超时 / 空命令
 ```
 
 ---
@@ -179,7 +193,7 @@ npm run mock            # 监听 7800，行为可预测
 |---|---|---|---|
 | `text` | 任务描述 | 入口、总控 | 总控、Agent |
 | `spec` | 规范条文 | 规范节点 | Agent、验收 |
-| `artifact` | 交付物 | Agent、数据库、页面、接口 | 验收 |
+| `artifact` | 交付物 | Agent、数据库、页面、接口、终端 | 验收 |
 | `verdict` | 判定结论 | 验收 | （终点） |
 
 **工具白名单**七个：`plan` `dispatch` `read` `write` `shell` `build` `verify`。校验在 `execNode` 之前，越权直接抛 `POLICY`。
@@ -222,6 +236,9 @@ SSE 推送 node-start / node-done / run-done
 | GET | `/api/db/tables?file=` | 列出表与行数 |
 | POST | `/api/db/query` | 执行只读 SQL |
 | POST | `/api/probe` | 代理 HTTP 探测 |
+| GET | `/api/cli/which` | 探测本机有没有 claude / codex / gemini / ollama |
+| POST | `/api/cli/run` | 起一条本地命令，NDJSON 流式返回 stdout / stderr / 退出码 |
+| POST | `/api/cli/kill` | 按运行 id 杀掉进程树 |
 | DELETE | `/api/cache` | 清空节点缓存 |
 
 ---
@@ -256,23 +273,25 @@ SSE 推送 node-start / node-done / run-done
 - 数据库窗口（SQLite 只读，`SELECT`/`WITH` 之外全部拒绝）
 - 页面窗口（真 iframe + 静态资源探测）
 - 接口窗口（服务端代理，无 CORS 问题）
+- **终端窗口**：spawn 本地命令，NDJSON 流式输出，杀进程树，非零退出记违规；`claude -p` / `codex exec` 实测可跑
 - 验收节点（段落检查 + 规范条目核对，兼容自由格式产物）
 - 演示数据、演示页、命令行 smoke 脚本、假模型端点
 
 **没做的，别指望**
-- **ACP 适配器是空的**。`adapter: "acp"` 目前只会走模拟产出并提示一句。要真接 Claude Code / Codex 这类 CLI，得 spawn 子进程 + JSON-RPC 握手，属于独立一轮。
-- **没有 PTY**。CLI 型 Agent 的终端窗口还没做。
+- **没有 PTY**。终端窗口吃的是 `claude -p` 这类一次性命令；交互式 TUI（直接敲 `claude` 进 REPL、`vim`）起不来，要它得接 `node-pty` + conpty。
+- **ACP 适配器是空的**。`adapter: "acp"` 目前只会走模拟产出并提示一句；真接要走 JSON-RPC 握手，属于独立一轮。现在接 CLI 型 Agent 请用终端窗口。
 - **数据库只支持 SQLite**。PostgreSQL / MySQL 要加驱动层。
 - **页面窗口没有 console 抓取**。探测只能发现"没起来、资源 404、缺 title"，运行时 JS 报错看不见。
 - **缓存和运行记录在内存里**，重启即失（`runs/` 目录留了位置，还没接上）。
-- **没有多用户、没有权限隔离**。它是本地单人工具，服务只监听 `127.0.0.1`，请不要绑 `0.0.0.0`——`/api/probe` 会以你的身份发任意请求。
+- **终端窗口不解析结构化输出**。它把 stdout 当一段文本，claude/codex 的 JSON 输出要你自己在命令里 `| jq` 收窄。
+- **没有多用户、没有权限隔离**。它是本地单人工具，服务只监听 `127.0.0.1`，请不要绑 `0.0.0.0`——`/api/probe` 和 `/api/cli/run` 都会以你的身份执行任意东西。
 
 ---
 
 ## 路线图
 
-1. ~~**真接 Agent**~~（OpenAI 兼容部分已完成，ACP 待做）
-2. **PTY 终端节点**。CLI 型 Agent 的入口。
+1. ~~**真接 Agent**~~（OpenAI 兼容已完成；CLI 走终端窗口，ACP 待做）
+2. ~~**CLI 终端节点**~~（无 PTY 版本已完成；真 PTY 另算一轮）
 3. **运行快照可回放**。每次运行落盘，能翻回去看某个节点当时收到了什么。
 4. **失败分支与重试**。现在节点失败只会阻塞下游。
 5. **变量引用表达式**。目前端口传整块值，多字段产物时不够用。
@@ -288,7 +307,7 @@ agent-loom/
 ├── graph.json           # 图定义，可直接编辑
 ├── src/
 │   ├── App.jsx          # 画布、顶栏、连线校验
-│   ├── nodes/           # 自定义节点（agent / verify / browser / db / api）
+│   ├── nodes/           # 自定义节点（agent / verify / browser / db / api / cli）
 │   ├── panels/          # 右侧检查器、运行日志
 │   ├── lib/ports.js     # 端口类型与连线规则（前端侧）
 │   └── theme.css        # 主题
@@ -296,6 +315,7 @@ agent-loom/
 ├── scripts/
 │   ├── seed-db.mjs      # 生成演示库
 │   ├── mock-openai.mjs  # 假模型端点，用来验证流式与工具循环
+│   ├── smoke-cli.mjs    # 终端窗口接口自测
 │   └── smoke.mjs        # 命令行跑图
 └── dev.db               # 演示库（npm run seed 生成，不入库）
 ```

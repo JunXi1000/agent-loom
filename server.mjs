@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { join, dirname, normalize, extname } from 'node:path';
+import { join, dirname, normalize, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 
@@ -78,6 +79,14 @@ const PORTS = {
   api: {
     in: [],
     out: [{ id: 'artifact', type: 'artifact' }]
+  },
+  /* CLI 型 Agent 的入口：在服务端 spawn 一条本地命令 */
+  cli: {
+    in: [
+      { id: 'prompt', type: 'text', optional: true },
+      { id: 'spec', type: 'spec', optional: true }
+    ],
+    out: [{ id: 'artifact', type: 'artifact' }]
   }
 };
 
@@ -105,13 +114,23 @@ const DEFAULTS = {
   verify: { name: '验收', role: '机器判定', tools: ['verify'] },
   browser: { name: '前端页面', role: '预览 · 真渲染', url: 'http://127.0.0.1:7792/demo/' },
   db: { name: '数据库', role: '只读 · SQLite', dbPath: './dev.db', sql: 'SELECT id, user_id, amount_cents, status FROM orders ORDER BY id DESC LIMIT 12' },
-  api: { name: '接口', role: '请求 · 响应', method: 'GET', url: 'http://127.0.0.1:7792/api/graph', body: '' }
+  api: { name: '接口', role: '请求 · 响应', method: 'GET', url: 'http://127.0.0.1:7792/api/graph', body: '' },
+  cli: {
+    name: 'CLI Agent',
+    role: '本地命令行 · claude / codex',
+    command: '',
+    cwd: '.',
+    prompt: '',
+    timeout: 180,
+    tools: ['shell', 'write']
+  }
 };
 
 const DEFAULT_SIZE = {
   browser: { width: 460, height: 320 },
   db: { width: 500, height: 360 },
-  api: { width: 440, height: 320 }
+  api: { width: 440, height: 320 },
+  cli: { width: 560, height: 360 }
 };
 
 /* ------------------------------------------------------------------ 状态层 */
@@ -801,6 +820,226 @@ export async function probePage(url) {
   return { ...r, title, scripts, brokenAssets };
 }
 
+/* --------------------------------------------------- CLI 进程（没有 PTY） */
+
+const CLI_TIMEOUT = Number(process.env.CLI_TIMEOUT || 180);
+const CLI_MAX_OUTPUT = 200000;
+const cliActive = new Map();
+const whichCache = new Map();
+
+const CLI_PRESETS = [
+  { name: 'Claude Code', bin: 'claude', command: 'claude -p', note: '提示词走 stdin' },
+  { name: 'Codex', bin: 'codex', command: 'codex exec "{{prompt}}"' },
+  { name: 'Gemini CLI', bin: 'gemini', command: 'gemini -p "{{prompt}}"' },
+  { name: 'Ollama', bin: 'ollama', command: 'ollama run qwen3 "{{prompt}}"' }
+];
+
+// eslint-disable-next-line no-control-regex
+const ANSI = /\u001b\[[0-9;?]*[A-Za-z]|\u001b\][^\u0007]*\u0007/g;
+const stripAnsi = (s) => String(s).replace(ANSI, '');
+
+function fillTpl(tpl, vars) {
+  return String(tpl || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k) => (vars[k] == null ? '' : String(vars[k])));
+}
+
+/** 树状杀进程：Windows 上 shell:true 起的是 cmd，孙进程要一起带走 */
+function killTree(child) {
+  if (!child || child.exitCode !== null) return;
+  if (process.platform === 'win32') {
+    try {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      return;
+    } catch {
+      /* 落到下面的 kill */
+    }
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    /* noop */
+  }
+}
+
+/**
+ * 跑一条本地命令，边跑边把输出吐出来。
+ * 没有 PTY —— 交互式 TUI（直接敲 claude 进 REPL）跑不了，
+ * 能吃的是 claude -p / codex exec / gemini -p 这类一次性命令。
+ */
+function runCli({ command, cwd, prompt, timeout = CLI_TIMEOUT, onChunk, onStart }) {
+  return new Promise((done, fail) => {
+    const line = String(command || '').trim();
+    if (!line) {
+      fail(Object.assign(new Error('没有填命令'), { code: 'CONFIG' }));
+      return;
+    }
+    const dir = resolve(ROOT, cwd || '.');
+    const id = uid();
+    const started = Date.now();
+    const limitSec = Math.max(5, Math.min(Number(timeout) || CLI_TIMEOUT, 600));
+
+    let child;
+    try {
+      child = spawn(line, [], {
+        cwd: dir,
+        shell: true,
+        windowsHide: true,
+        env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb', CI: '1' }
+      });
+    } catch (err) {
+      fail(Object.assign(new Error(`命令起不来：${err.message}`), { code: 'SPAWN' }));
+      return;
+    }
+
+    cliActive.set(id, child);
+    onStart?.({ id, command: line, cwd: dir });
+
+    let out = '';
+    let err = '';
+    let timedOut = false;
+    let settled = false;
+
+    const take = (stream) => (buf) => {
+      const text = stripAnsi(buf.toString('utf8'));
+      if (stream === 'out') {
+        if (out.length < CLI_MAX_OUTPUT) out += text;
+      } else if (err.length < CLI_MAX_OUTPUT) {
+        err += text;
+      }
+      onChunk?.({ stream, text, total: out.length + err.length });
+    };
+    child.stdout?.on('data', take('out'));
+    child.stderr?.on('data', take('err'));
+
+    // 模板里没有 {{prompt}} 时把提示词喂 stdin，省掉一层 shell 引号转义
+    if (prompt && !/\{\{\s*prompt\s*\}\}/.test(line)) {
+      try {
+        child.stdin.write(prompt.endsWith('\n') ? prompt : `${prompt}\n`);
+        child.stdin.end();
+      } catch {
+        /* 有些命令不吃 stdin，忽略 */
+      }
+    }
+    try {
+      child.stdin?.end();
+    } catch {
+      /* already closed */
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+    }, limitSec * 1000);
+
+    const finish = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cliActive.delete(id);
+      done({ id, command: line, cwd: dir, code, signal, timedOut, ms: Date.now() - started, out, err });
+    };
+
+    child.on('error', (e) => {
+      err += `\n[spawn 失败] ${e.message}`;
+      finish(null, 'ERROR');
+    });
+    child.on('close', (code, signal) => finish(code, signal));
+  });
+}
+
+async function whichOne(name) {
+  const hit = whichCache.get(name);
+  if (hit && Date.now() - hit.at < 60000) return hit.value;
+  const value = await new Promise((done) => {
+    const cmd = process.platform === 'win32' ? `where ${name}` : `command -v ${name}`;
+    let buf = '';
+    let c;
+    try {
+      c = spawn(cmd, [], { shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      done({ ok: false, path: '' });
+      return;
+    }
+    c.stdout.on('data', (b) => (buf += b.toString()));
+    c.on('error', () => done({ ok: false, path: '' }));
+    c.on('close', (code) => done({ ok: code === 0, path: code === 0 ? buf.split(/\r?\n/)[0].trim() : '' }));
+  });
+  whichCache.set(name, { at: Date.now(), value });
+  return value;
+}
+
+/** CLI 节点的执行：模板填充 → spawn → 把输出整理成产物 */
+async function execCliNode(node, run, inputs, log) {
+  const d = node.data || {};
+  if (!(d.tools || []).includes('shell')) {
+    throw Object.assign(new Error(`${d.name} 没有 shell 权限，不能起本地进程`), { code: 'POLICY', tool: 'shell' });
+  }
+
+  const prompt = inputs.prompt || d.prompt || '';
+  const command = fillTpl(d.command, { prompt, spec: inputs.spec || '' });
+
+  // 没填命令就走模拟，保持「开箱能跑」的约定
+  if (!command.trim()) {
+    await sleep(240);
+    const text = envArtifact(node, '（未配置命令）', ['命令为空，本次按模拟产出', '在右侧填一条命令，例如 claude -p'], []);
+    run.artifacts[node.id] = text;
+    return { outputs: { artifact: text }, summary: '未配置命令，模拟产出' };
+  }
+
+  log(`$ ${command.slice(0, 120)}`);
+  if (!prompt && !/\{\{\s*prompt\s*\}\}/.test(command)) log('没有提示词可喂，命令自己去拿上下文');
+
+  let tail = '';
+  let lastFlush = 0;
+  let chars = 0;
+  const r = await runCli({
+    command,
+    cwd: d.cwd || '.',
+    prompt,
+    timeout: d.timeout,
+    onChunk: ({ stream, text, total }) => {
+      chars = total;
+      const push = (text || '').trim();
+      if (push) tail = push.slice(-60).replace(/\s+/g, ' ');
+      const now = Date.now();
+      if (now - lastFlush > 900) {
+        lastFlush = now;
+        log(`▍ ${stream === 'err' ? 'stderr' : 'stdout'} ${chars} 字 · …${tail}`);
+      }
+    }
+  });
+
+  const codeText = r.code === 0 ? '0' : (r.code ?? r.signal ?? '未知');
+  const raw = (r.out || '').trim();
+  const rawTail = raw.length > 1800 ? raw.slice(-1800) : raw;
+
+  const lines = [
+    `命令：${command.slice(0, 160)}`,
+    `目录：${r.cwd}`,
+    `退出码：${codeText} · ${r.ms}ms${r.timedOut ? `（超时 ${Math.min(Number(d.timeout) || CLI_TIMEOUT, 600)}s 被杀）` : ''}`,
+    `输出：${raw ? `${raw.split('\n').length} 行 / ${raw.length} 字` : '空'}${r.err ? ` · stderr ${r.err.length} 字` : ''}`
+  ];
+  const violations = [];
+  if (r.timedOut) violations.push('命令超时，被强制终止');
+  if (r.code !== 0 && !r.timedOut) violations.push(`退出码非零（${codeText}）`);
+  if (!raw) violations.push('命令没有往 stdout 输出任何内容');
+  if (r.err.trim()) violations.push(`stderr 有内容：${r.err.trim().split('\n')[0].slice(0, 60)}`);
+
+  const text = [
+    envArtifact(node, `跑命令：${command.slice(0, 80)}`, lines, violations),
+    '',
+    '## 原始输出',
+    ...(rawTail ? rawTail.split('\n').map((l) => `  ${l}`) : ['  （无）'])
+  ].join('\n');
+
+  run.artifacts[node.id] = text;
+  return {
+    outputs: { artifact: text },
+    summary: r.code === 0
+      ? `退出码 0 · ${r.ms}ms · ${raw.length} 字输出`
+      : `退出码 ${codeText}${r.timedOut ? ' · 超时' : ''} · ${raw.length} 字输出`
+  };
+}
+
 /* ---------------------------------------------------- 环境窗口的产物格式 */
 
 function envArtifact(node, task, lines, violations) {
@@ -892,6 +1131,10 @@ async function execNode(node, run, inputs, log, ctx = { depth: 0, chain: [] }) {
 
   if (node.type === 'browser' || node.type === 'db' || node.type === 'api') {
     return execEnvNode(node, run, inputs, log);
+  }
+
+  if (node.type === 'cli') {
+    return execCliNode(node, run, inputs, log);
   }
 
   if (node.type === 'entry') {
@@ -1222,6 +1465,7 @@ const server = createServer(async (req, res) => {
         ports: PORTS,
         portTypes: PORT_TYPES,
         tools: TOOLS,
+        cliPresets: CLI_PRESETS,
         cacheSize: cache.size,
         running: running ? running.id : null
       });
@@ -1349,6 +1593,85 @@ const server = createServer(async (req, res) => {
   if (p === '/api/cache' && req.method === 'DELETE') {
     cache.clear();
     return json(res, { ok: true });
+  }
+
+  if (p === '/api/cli/which') {
+    const names = (url.searchParams.get('names') || CLI_PRESETS.map((x) => x.bin).join(','))
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const found = {};
+    await Promise.all(names.map(async (n) => (found[n] = await whichOne(n))));
+    return json(res, { ok: true, found, presets: CLI_PRESETS });
+  }
+
+  if (p === '/api/cli/kill' && req.method === 'POST') {
+    const body = await readBody(req);
+    const child = cliActive.get(body.id);
+    if (!child) return json(res, { ok: false, message: '这个进程已经结束了' }, 404);
+    killTree(child);
+    return json(res, { ok: true });
+  }
+
+  /* 手动跑一条命令：NDJSON 流，一行一个事件，前端边收边贴到终端窗口 */
+  if (p === '/api/cli/run' && req.method === 'POST') {
+    const body = await readBody(req);
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-store, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no'
+    });
+    let closed = false;
+    let lastId = null;
+    const write = (obj) => {
+      if (closed) return;
+      try {
+        res.write(`${JSON.stringify(obj)}\n`);
+      } catch {
+        closed = true;
+      }
+    };
+    res.on('close', () => {
+      closed = true;
+      // 客户端断开就把进程带走，别留孤儿
+      if (!res.writableEnded) {
+        const child = cliActive.get(lastId);
+        if (child) killTree(child);
+      }
+    });
+    try {
+      const r = await runCli({
+        command: body.command,
+        cwd: body.cwd || '.',
+        prompt: body.prompt,
+        timeout: body.timeout,
+        onStart: (info) => {
+          lastId = info.id;
+          write({ t: 'start', ...info });
+        },
+        onChunk: ({ stream, text }) => write({ t: stream, d: text })
+      });
+      write({
+        t: 'end',
+        code: r.code,
+        signal: r.signal,
+        ms: r.ms,
+        timedOut: r.timedOut,
+        chars: r.out.length + r.err.length
+      });
+    } catch (err) {
+      write({ t: 'err', d: `\n[启动失败] ${err.message}` });
+      write({ t: 'end', code: null, ms: 0, timedOut: false, error: err.message });
+    }
+    if (!closed) {
+      try {
+        res.end();
+      } catch {
+        /* noop */
+      }
+    }
+    return;
   }
 
   if (p.startsWith('/api/')) return json(res, { error: 'not found' }, 404);

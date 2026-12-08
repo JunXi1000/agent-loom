@@ -16,11 +16,12 @@ import {
 import '@xyflow/react/dist/style.css';
 import { nodeTypes, NodeEdit } from './nodes/index.jsx';
 import { BrowserNode, DbNode, ApiNode } from './nodes/env.jsx';
+import { CliNode } from './nodes/cli.jsx';
 import Inspector from './panels/Inspector.jsx';
 import RunLog from './panels/RunLog.jsx';
 import { PORTS, PORT_TYPES, checkConnection } from './lib/ports.js';
 
-const ALL_NODE_TYPES = { ...nodeTypes, browser: BrowserNode, db: DbNode, api: ApiNode };
+const ALL_NODE_TYPES = { ...nodeTypes, browser: BrowserNode, db: DbNode, api: ApiNode, cli: CliNode };
 
 const EDGE_STYLE = {
   type: 'default',
@@ -35,7 +36,8 @@ const MINIMAP_COLOR = {
   verify: '#a78bfa',
   browser: '#5d8f6a',
   db: '#c98b4b',
-  api: '#8f9bd4'
+  api: '#8f9bd4',
+  cli: '#d98c8c'
 };
 
 function cleanNode(n) {
@@ -380,6 +382,7 @@ function Flow() {
           <button onClick={() => addNode('browser', '前端页面')}>＋ 页面</button>
           <button onClick={() => addNode('db', '数据库')}>＋ 数据库</button>
           <button onClick={() => addNode('api', '接口')}>＋ 接口</button>
+          <button onClick={() => addNode('cli', '终端')}>＋ 终端</button>
           <button onClick={() => addNode('agent', 'Agent')}>＋ Agent</button>
           <div className="spacer" />
           <div className="kpi">

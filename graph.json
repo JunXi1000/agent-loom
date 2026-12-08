@@ -161,6 +161,28 @@
           "read"
         ]
       }
+    },
+    {
+      "id": "n_cli",
+      "type": "cli",
+      "position": {
+        "x": 1660,
+        "y": 40
+      },
+      "width": 560,
+      "height": 360,
+      "data": {
+        "name": "Claude Code",
+        "role": "CLI · 本地进程",
+        "command": "claude -p",
+        "cwd": ".",
+        "prompt": "",
+        "timeout": 180,
+        "tools": [
+          "shell",
+          "write"
+        ]
+      }
     }
   ],
   "edges": [

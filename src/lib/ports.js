@@ -33,7 +33,14 @@ export const PORTS = {
   },
   browser: { in: [], out: [{ id: 'artifact', type: 'artifact' }] },
   db: { in: [], out: [{ id: 'artifact', type: 'artifact' }] },
-  api: { in: [], out: [{ id: 'artifact', type: 'artifact' }] }
+  api: { in: [], out: [{ id: 'artifact', type: 'artifact' }] },
+  cli: {
+    in: [
+      { id: 'prompt', type: 'text', optional: true },
+      { id: 'spec', type: 'spec', optional: true }
+    ],
+    out: [{ id: 'artifact', type: 'artifact' }]
+  }
 };
 
 export const TOOLS = {

@@ -8,7 +8,8 @@ const TYPE_LABEL = {
   verify: '验收节点',
   browser: '页面预览窗口',
   db: '数据库窗口',
-  api: '接口窗口'
+  api: '接口窗口',
+  cli: 'CLI 终端窗口'
 };
 
 const ENV = ['browser', 'db', 'api'];
@@ -182,6 +183,41 @@ export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact
               <div className="hint" style={{ marginTop: 6 }}>
                 填了 baseUrl 就真调模型，留空走模拟。密钥支持 <code>{'${ENV_NAME}'}</code> 引用，不会写进 graph.json。
                 想让它可以「叫别的 Agent 干活」，必须勾上「派发」——没有这个工具，它想派也派不了。
+              </div>
+            </div>
+          )}
+
+          {node.type === 'cli' && (
+            <div className="field">
+              <label>命令 · 在服务端 spawn</label>
+              <input
+                className="ins-input mono"
+                placeholder="claude -p"
+                value={d.command || ''}
+                onChange={(e) => onPatch(node.id, { command: e.target.value })}
+              />
+              <input
+                className="ins-input"
+                placeholder="工作目录，相对 agent-graph 目录"
+                value={d.cwd || '.'}
+                onChange={(e) => onPatch(node.id, { cwd: e.target.value })}
+              />
+              <input
+                className="ins-input"
+                placeholder="超时秒数，默认 180（上限 600）"
+                value={d.timeout ?? 180}
+                onChange={(e) => onPatch(node.id, { timeout: Number(e.target.value) || 180 })}
+              />
+              <textarea
+                rows={2}
+                placeholder="固定提示词（可选）；有上游 prompt 端口时会覆盖它"
+                value={d.prompt || ''}
+                onChange={(e) => onPatch(node.id, { prompt: e.target.value })}
+              />
+              <div className="hint" style={{ marginTop: 6 }}>
+                <b>没有 PTY</b>：交互式 REPL 起不来，能吃的是 <code>claude -p</code>、<code>codex exec</code> 这类一次性命令。
+                命令里写 <code>{'{{prompt}}'}</code> 就把上游文本拼进去，不写就喂 stdin（少一层引号转义）。
+                跑图时输出会整理成产物交给下游，非零退出码记进「违规」。
               </div>
             </div>
           )}
