@@ -93,7 +93,7 @@ const TOOLS = {
   verify: { label: '验收', hint: '按规则判定产物' }
 };
 
-const MAX_DEPTH = 3;
+const MAX_DEPTH = Number(process.env.MAX_DEPTH || 3);
 const MAX_FANOUT = 3;
 
 /* 新建节点时的默认配置 */
@@ -134,6 +134,7 @@ function emit(evt) {
 }
 
 const nodeOf = (id) => graph.nodes.find((n) => n.id === id);
+const nodeOfByName = (name) => graph.nodes.find((n) => n.data?.name === name || n.id === name);
 
 function portsOf(node) {
   return PORTS[node.type] || { in: [], out: [] };
@@ -287,6 +288,391 @@ function makeArtifact(node, task, spec) {
   if (violations.length) for (const v of violations) lines.push(`- ${v}`);
   else lines.push('- 无');
   return { text: lines.join('\n'), violations };
+}
+
+/* ------------------------------------------- 模型适配（OpenAI 兼容协议） */
+
+const MODEL_TIMEOUT = Number(process.env.MODEL_TIMEOUT || 120000);
+const MAX_TOOL_ROUNDS = Number(process.env.MAX_TOOL_ROUNDS || 4);
+
+// apiKey 支持写 ${ENV_NAME}，避免把密钥写进 graph.json 被提交
+function envExpand(s) {
+  return String(s || '').replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, k) => process.env[k] || '');
+}
+
+function chatUrl(baseUrl) {
+  const b = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!b) return '';
+  return /\/chat\/completions$/.test(b) ? b : `${b}/chat/completions`;
+}
+
+/**
+ * 一次对话调用。优先用流式；端点若返回整包 JSON 也能吃。
+ * onDelta 收到增量文本，用于在画布上显示"正在输出"。
+ */
+async function chat({ baseUrl, apiKey, model, messages, tools, temperature, onDelta }) {
+  const url = chatUrl(baseUrl);
+  if (!url) throw Object.assign(new Error('没有配置 baseUrl'), { code: 'CONFIG' });
+  if (!model) throw Object.assign(new Error('没有配置 model'), { code: 'CONFIG' });
+
+  const body = { model, messages, stream: true };
+  if (tools?.length) body.tools = tools;
+  if (typeof temperature === 'number') body.temperature = temperature;
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), MODEL_TIMEOUT);
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {})
+      },
+      body: JSON.stringify(body),
+      signal: ac.signal
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    if (err.name === 'AbortError') {
+      throw Object.assign(new Error(`模型响应超时（${MODEL_TIMEOUT / 1000}s）`), { code: 'TIMEOUT' });
+    }
+    throw Object.assign(new Error(`连不上模型端点 ${url}：${err.message}`), { code: 'NETWORK' });
+  }
+
+  if (!res.ok) {
+    clearTimeout(timer);
+    const text = await res.text().catch(() => '');
+    throw Object.assign(new Error(`模型端点返回 ${res.status}：${text.slice(0, 200)}`), { code: 'HTTP' });
+  }
+
+  if (!(res.headers.get('content-type') || '').includes('event-stream')) {
+    const j = await res.json();
+    clearTimeout(timer);
+    const msg = j.choices?.[0]?.message || {};
+    if (msg.content) onDelta?.(msg.content);
+    return { content: msg.content || '', toolCalls: msg.tool_calls || [], usage: j.usage };
+  }
+
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let content = '';
+  const calls = [];
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        let j;
+        try {
+          j = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        const delta = j.choices?.[0]?.delta;
+        if (!delta) continue;
+        if (delta.content) {
+          content += delta.content;
+          onDelta?.(delta.content);
+        }
+        for (const tc of delta.tool_calls || []) {
+          const i = tc.index ?? 0;
+          calls[i] = calls[i] || { id: '', type: 'function', function: { name: '', arguments: '' } };
+          if (tc.id) calls[i].id = tc.id;
+          if (tc.function?.name) calls[i].function.name += tc.function.name;
+          if (tc.function?.arguments) calls[i].function.arguments += tc.function.arguments;
+        }
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    reader.cancel().catch(() => {});
+  }
+
+  return { content, toolCalls: calls.filter(Boolean) };
+}
+
+/* ------------------------------------- 工具：让 agent 自己决定找谁帮忙 */
+
+function agentNodes() {
+  return graph.nodes.filter((n) => n.type === 'agent');
+}
+
+function toolsFor(node) {
+  const d = node.data || {};
+  const has = (t) => (d.tools || []).includes(t);
+  const defs = [];
+
+  if (has('dispatch')) {
+    const peers = agentNodes()
+      .filter((n) => n.id !== node.id)
+      .map((n) => (n.data.role ? `${n.data.name}（${n.data.role}）` : n.data.name));
+    defs.push({
+      type: 'function',
+      function: {
+        name: 'ask_agent',
+        description:
+          '把一段任务交给画布里的另一个 Agent，同步等它做完并把结论拿回来。' +
+          '遇到不属于自己职责的活，用它交出去，不要自己硬干。',
+        parameters: {
+          type: 'object',
+          properties: {
+            agent: {
+              type: 'string',
+              description: `目标 Agent 的名字。可选：${peers.join('、') || '（当前没有其他 Agent）'}`
+            },
+            task: { type: 'string', description: '要它做什么，写清楚输入和期望产出' }
+          },
+          required: ['agent', 'task']
+        }
+      }
+    });
+  }
+
+  if (has('read')) {
+    defs.push({
+      type: 'function',
+      function: {
+        name: 'read_artifact',
+        description: '读取本轮运行中某个节点已经产出的交付物全文。',
+        parameters: {
+          type: 'object',
+          properties: { node: { type: 'string', description: '节点名字' } },
+          required: ['node']
+        }
+      }
+    });
+  }
+
+  defs.push({
+    type: 'function',
+    function: {
+      name: 'list_agents',
+      description: '列出画布上所有 Agent 的名字、职责和可用工具。',
+      parameters: { type: 'object', properties: {} }
+    }
+  });
+
+  return defs;
+}
+
+function systemPrompt(node) {
+  const d = node.data || {};
+  const lines = [`你是「${d.name || 'Agent'}」，在一条多 Agent 协作流水线里工作。`];
+  if (d.role) lines.push(`职责边界：${d.role}。`);
+  lines.push('');
+  lines.push('工作规则：');
+  lines.push('1. 只做职责范围内的事。范围外的活，用 ask_agent 交给合适的节点，不要越权自己做。');
+  lines.push('2. 产出要具体：改了什么、改在哪、怎么验证。禁止写「已完成」「已优化」这类没有信息的结论。');
+  lines.push('3. 如果任务与给定规范冲突，直接指出冲突条目，不要擅自变通。');
+  if (d.system) {
+    lines.push('');
+    lines.push(d.system);
+  }
+  return lines.join('\n');
+}
+
+function userPrompt(node, inputs) {
+  const parts = ['## 任务', inputs.prompt || ''];
+  if (inputs.spec) parts.push('', '## 必须遵循的规范', inputs.spec);
+  if (inputs.artifact) parts.push('', '## 上游产物（供参考）', String(inputs.artifact).slice(0, 4000));
+  return parts.join('\n');
+}
+
+/** 按名字找 agent 节点 */
+function findAgent(name) {
+  const key = String(name || '').trim();
+  return (
+    agentNodes().find((n) => n.data.name === key) ||
+    agentNodes().find((n) => n.id === key) ||
+    agentNodes().find((n) => (n.data.name || '').includes(key) && key.length >= 2) ||
+    null
+  );
+}
+
+/**
+ * 跑一个 agent 节点的模型对话（含工具循环）。
+ * 供图执行与 ask_agent 递归共用。
+ */
+async function runAgentNode(node, run, inputs, ctx, log) {
+  const d = node.data || {};
+  const task = inputs.prompt || '';
+  if (!task) throw Object.assign(new Error('没有收到 prompt'), { code: 'INPUT' });
+
+  const adapter = d.adapter || 'openai';
+  // baseUrl 优先：填了端点就按 OpenAI 兼容协议真跑，adapter 字段只作标记
+  if (d.baseUrl && adapter !== 'mock') {
+    // fallthrough 到下面的模型调用
+  } else {
+    // 没有端点就走模拟，保证演示图开箱能跑
+    if (adapter === 'acp') log('adapter=acp 尚未实现，本次按模拟产出（想真跑就填 baseUrl）');
+    await sleep(320 + Math.random() * 380);
+    const art = makeArtifact(node, task, inputs.spec);
+    run.artifacts[node.id] = art.text;
+    return { text: art.text, violations: art.violations, simulated: true };
+  }
+
+  const messages = [
+    { role: 'system', content: systemPrompt(node) },
+    { role: 'user', content: userPrompt(node, inputs) }
+  ];
+  const tools = toolsFor(node);
+
+  let text = '';
+  let rounds = 0;
+  let toolCount = 0;
+
+  while (rounds < MAX_TOOL_ROUNDS) {
+    rounds += 1;
+
+    let received = 0;
+    let tail = '';
+    let lastFlush = 0;
+    const res = await chat({
+      baseUrl: d.baseUrl,
+      apiKey: envExpand(d.apiKey),
+      model: d.model,
+      messages,
+      tools,
+      temperature: typeof d.temperature === 'number' ? d.temperature : undefined,
+      onDelta: (delta) => {
+        received += delta.length;
+        tail = (tail + delta).slice(-48).replace(/\s+/g, ' ');
+        const now = Date.now();
+        if (now - lastFlush > 700) {
+          lastFlush = now;
+          log(`▍ ${received} 字 · …${tail}`);
+        }
+      }
+    });
+
+    text += res.content || '';
+
+    if (!res.toolCalls.length) break;
+
+    messages.push({
+      role: 'assistant',
+      content: res.content || null,
+      tool_calls: res.toolCalls
+    });
+
+    for (const tc of res.toolCalls) {
+      toolCount += 1;
+      const name = tc.function?.name || '';
+      let args = {};
+      try {
+        args = JSON.parse(tc.function?.arguments || '{}');
+      } catch {
+        args = {};
+      }
+
+      let output = '';
+      try {
+        if (name === 'ask_agent') {
+          output = await callPeer({ from: node, run, ctx, log, ...args });
+        } else if (name === 'read_artifact') {
+          const target = findAgent(args.node) || nodeOfByName(args.node);
+          if (!target) throw new Error(`找不到节点「${args.node}」`);
+          output = run.artifacts[target.id] || `「${target.data?.name}」本轮还没有产出`;
+        } else if (name === 'list_agents') {
+          output = agentNodes()
+            .map((n) => `- ${n.data.name}：${n.data.role || '无说明'}｜工具 ${(n.data.tools || []).join('/') || '无'}`)
+            .join('\n');
+        } else {
+          output = `未知工具 ${name}`;
+        }
+      } catch (err) {
+        // 工具失败不打断整轮，把原因交回给模型，让它自己换策略
+        output = `调用失败：${err.message}`;
+        log(`✗ ${name} 失败：${err.message}`);
+      }
+
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id || `call_${toolCount}`,
+        content: String(output).slice(0, 8000)
+      });
+    }
+  }
+
+  if (rounds >= MAX_TOOL_ROUNDS) {
+    log(`工具轮次已达上限 ${MAX_TOOL_ROUNDS}，停止继续调用`);
+  }
+
+  text = (text || '').trim();
+  if (!text) throw Object.assign(new Error('模型没有返回任何内容'), { code: 'EMPTY' });
+
+  run.artifacts[node.id] = text;
+  return { text, toolCount, rounds };
+}
+
+/** ask_agent 的实际执行：带链重入与深度护栏 */
+async function callPeer({ from, run, ctx, log, agent, task }) {
+  const target = findAgent(agent);
+  if (!target) throw new Error(`画布上没有名为「${agent}」的 Agent`);
+  if (target.id === from.id) throw new Error('不能把任务派给自己');
+  if (ctx.chain.includes(target.id)) {
+    throw new Error(`调用链里已经出现过「${target.data.name}」，拒绝重入（防止 A→B→A 死循环）`);
+  }
+  if (ctx.depth >= MAX_DEPTH) {
+    throw new Error(`调用深度已达上限 ${MAX_DEPTH} 层，请自己完成或交回给上游`);
+  }
+
+  const t0 = Date.now();
+  emit({
+    type: 'node-call',
+    runId: run.id,
+    nodeId: target.id,
+    from: from.id,
+    fromName: from.data.name,
+    depth: ctx.depth + 1,
+    at: nowLabel()
+  });
+  log(`→ 交给 ${target.data.name}：${String(task).slice(0, 48)}`);
+
+  try {
+    const out = await runAgentNode(
+      target,
+      run,
+      { prompt: task },
+      { depth: ctx.depth + 1, chain: [...ctx.chain, from.id] },
+      (t) => log(`  [${target.data.name}] ${t}`)
+    );
+    emit({
+      type: 'node-call-done',
+      runId: run.id,
+      nodeId: target.id,
+      from: from.id,
+      fromName: from.data.name,
+      ms: Date.now() - t0,
+      ok: true,
+      at: nowLabel()
+    });
+    log(`← ${target.data.name} 回来了（${out.text.length} 字）`);
+    return out.text;
+  } catch (err) {
+    emit({
+      type: 'node-call-done',
+      runId: run.id,
+      nodeId: target.id,
+      from: from.id,
+      fromName: from.data.name,
+      ms: Date.now() - t0,
+      ok: false,
+      reason: err.message,
+      at: nowLabel()
+    });
+    throw err;
+  }
 }
 
 /* ---------------------------------------------------- 环境窗口（真跑，不是模拟） */
@@ -500,7 +886,7 @@ async function execEnvNode(node, run, inputs, log) {
   throw Object.assign(new Error(`未知环境节点 ${node.type}`), { code: 'TYPE' });
 }
 
-async function execNode(node, run, inputs, log) {
+async function execNode(node, run, inputs, log, ctx = { depth: 0, chain: [] }) {
   const data = node.data || {};
   const tools = data.tools || [];
 
@@ -544,14 +930,18 @@ async function execNode(node, run, inputs, log) {
       });
     }
     log(`接到任务：${task.slice(0, 60)}`);
-    if (tools.includes('shell')) log('使用 shell：扫描 pages 目录');
-    if (tools.includes('build')) log('使用 build：跑一次构建校验');
-    await sleep(320 + Math.random() * 380);
-    const art = makeArtifact(node, task, inputs.spec);
-    run.artifacts[node.id] = art.text;
+    if (data.baseUrl && data.adapter !== 'mock') {
+      log(`模型：${data.model || '(未填 model)'} @ ${data.baseUrl}`);
+    } else {
+      if (tools.includes('shell')) log('使用 shell：扫描 pages 目录');
+      if (tools.includes('build')) log('使用 build：跑一次构建校验');
+    }
+    const out = await runAgentNode(node, run, inputs, ctx, log);
     return {
-      outputs: { artifact: art.text },
-      summary: art.violations.length ? `产出 1 份，带 ${art.violations.length} 条违规` : '产出 1 份，无违规'
+      outputs: { artifact: out.text },
+      summary: out.simulated
+        ? `模拟产出（未配 baseUrl），${out.text.length} 字`
+        : `产出 ${out.text.length} 字${out.toolCount ? `，调用工具 ${out.toolCount} 次` : ''}`
     };
   }
 
@@ -577,10 +967,23 @@ async function execNode(node, run, inputs, log) {
 
     for (const [handle, text] of items) {
       const who = labelFor(handle);
-      if (!text.includes('## 产物')) reasons.push(`${who}：产物缺少「## 产物」段落`);
-      const section = (text.split('## 违规')[1] || '').split('\n## ')[0];
-      const bad = section.split('\n').filter((l) => l.trim().startsWith('- ') && !/无/.test(l));
-      for (const b of bad) reasons.push(`${who}：${b.replace(/^-\s*/, '').slice(0, 58)}`);
+      const structured = text.includes('## 产物');
+      // 有结构就按段落取；真模型写的自由文本整篇当产物
+      const body = structured
+        ? (text.split('## 产物')[1] || '').split(/\n## /)[0].trim()
+        : text.trim();
+
+      if (!body) reasons.push(`${who}：产物为空`);
+      else if (!structured && body.length < 40) {
+        reasons.push(`${who}：产物只有 ${body.length} 字，看不出实际做了什么`);
+      }
+
+      // 只在它自己声明了违规段时才读，没声明不等于通过
+      if (structured) {
+        const section = (text.split('## 违规')[1] || '').split(/\n## /)[0];
+        const bad = section.split('\n').filter((l) => l.trim().startsWith('- ') && !/无/.test(l));
+        for (const b of bad) reasons.push(`${who}：${b.replace(/^-\s*/, '').slice(0, 58)}`);
+      }
     }
 
     const required = (spec.match(/^[-·]\s*(.+)$/gm) || []).map((s) => s.replace(/^[-·]\s*/, '').trim());
@@ -673,7 +1076,7 @@ async function runGraph(rootId) {
     const log = (text) => emit({ type: 'node-log', runId: run.id, nodeId: id, text, at: nowLabel() });
 
     try {
-      const result = await execNode(node, run, inputs, log);
+      const result = await execNode(node, run, inputs, log, { depth: 0, chain: [] });
       values[id] = result.outputs;
       cache.set(key, { values: result.outputs, summary: result.summary });
       run.steps[id] = {

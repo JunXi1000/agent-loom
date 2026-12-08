@@ -10,7 +10,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "seed": "node scripts/seed-db.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "mock": "node scripts/mock-openai.mjs"
   },
   "dependencies": {
     "@xyflow/react": "^12.3.6",

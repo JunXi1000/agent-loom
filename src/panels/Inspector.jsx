@@ -57,6 +57,25 @@ export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact
         <span>{isEntry ? '是' : '否'}</span>
       </div>
 
+      {node.type === 'agent' && (
+        <>
+          <div className="kv">
+            <span>执行方式</span>
+            <span>{d.baseUrl ? '真调模型' : '模拟'}</span>
+          </div>
+          <div className="kv">
+            <span>模型</span>
+            <span>{d.baseUrl ? d.model || '未填' : '—'}</span>
+          </div>
+          {d.depth > 0 && (
+            <div className="kv">
+              <span>被调用深度</span>
+              <span>第 {d.depth} 层</span>
+            </div>
+          )}
+        </>
+      )}
+
       <div className="field" style={{ marginTop: 12 }}>
         <button className="primary" onClick={() => onSetEntry(node.id)} disabled={isEntry}>
           {isEntry ? '当前入口' : '设为入口'}
@@ -132,6 +151,40 @@ export default function Inspector({ node, onPatch, onSetEntry, isEntry, artifact
               去掉「写文件」，这个节点就产不出交付物；去掉「验收」，它就判不了。不是提示词约束，是执行时直接拒绝。
             </div>
           </div>
+
+          {node.type === 'agent' && (
+            <div className="field">
+              <label>模型端点 · OpenAI 兼容协议</label>
+              <input
+                className="ins-input"
+                placeholder="http://127.0.0.1:11434/v1"
+                value={d.baseUrl || ''}
+                onChange={(e) => onPatch(node.id, { baseUrl: e.target.value })}
+              />
+              <input
+                className="ins-input"
+                placeholder="model，如 deepseek-chat / glm-5 / qwen3"
+                value={d.model || ''}
+                onChange={(e) => onPatch(node.id, { model: e.target.value })}
+              />
+              <input
+                className="ins-input"
+                placeholder="apiKey，可写 ${DEEPSEEK_API_KEY}"
+                value={d.apiKey || ''}
+                onChange={(e) => onPatch(node.id, { apiKey: e.target.value })}
+              />
+              <textarea
+                rows={3}
+                placeholder="额外 system 指令（可选）"
+                value={d.system || ''}
+                onChange={(e) => onPatch(node.id, { system: e.target.value })}
+              />
+              <div className="hint" style={{ marginTop: 6 }}>
+                填了 baseUrl 就真调模型，留空走模拟。密钥支持 <code>{'${ENV_NAME}'}</code> 引用，不会写进 graph.json。
+                想让它可以「叫别的 Agent 干活」，必须勾上「派发」——没有这个工具，它想派也派不了。
+              </div>
+            </div>
+          )}
 
           {node.type === 'agent' && (
             <div className="field">

@@ -169,6 +169,21 @@ function Flow() {
         case 'node-log':
           pushLog('log', name, evt.text, evt.at);
           break;
+        case 'node-call':
+          markNode(evt.nodeId, {
+            status: 'running',
+            summary: `被「${evt.fromName || nameOf(evt.from)}」叫走`,
+            depth: evt.depth
+          });
+          pushLog('log', name, `← 被「${evt.fromName || nameOf(evt.from)}」派活（第 ${evt.depth} 层）`, evt.at);
+          break;
+        case 'node-call-done':
+          markNode(evt.nodeId, {
+            status: evt.ok ? 'ok' : 'fail',
+            summary: evt.ok ? `替「${nameOf(evt.from)}」跑完` : `失败：${evt.reason}`
+          });
+          pushLog(evt.ok ? 'ok' : 'fail', name, evt.ok ? `回话给上游（${evt.ms}ms）` : evt.reason, evt.at);
+          break;
         case 'node-done':
           markNode(evt.nodeId, {
             status: evt.pass === false ? 'fail' : 'ok',
@@ -352,7 +367,7 @@ function Flow() {
         <header className="topbar">
           <div className="brand">
             <span className="mark" />
-            Agent Graph
+            Loom 织机
             <span className="sub">节点式多智能体画布</span>
           </div>
           <button className="primary" onClick={run} disabled={running || !loaded}>
