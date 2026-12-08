@@ -1,8 +1,21 @@
 import { createContext, useContext } from 'react';
-import { Handle, Position } from '@xyflow/react';
+import { Handle, NodeResizer, Position } from '@xyflow/react';
 import { PORT_TYPES } from '../lib/ports.js';
 
 export const NodeEdit = createContext(() => {});
+
+/* 拖角改大小。锁定的节点不给改，尺寸也归固定的一部分。 */
+export function Resizer({ selected, locked, minWidth = 180, minHeight = 100 }) {
+  return (
+    <NodeResizer
+      isVisible={!!selected && !locked}
+      minWidth={minWidth}
+      minHeight={minHeight}
+      lineClassName="rz-line"
+      handleClassName="rz-hd"
+    />
+  );
+}
 
 export const STATUS = {
   idle: '就绪',
@@ -42,6 +55,11 @@ export function Head({ data, badge, isEntry }) {
         <i>{data.role}</i>
       </div>
       {isEntry && <span className="nd-entry">入口</span>}
+      {data.locked && (
+        <span className="nd-lock" title="位置与尺寸已固定">
+          固定
+        </span>
+      )}
       {badge && <span className="nd-badge">{badge}</span>}
     </div>
   );

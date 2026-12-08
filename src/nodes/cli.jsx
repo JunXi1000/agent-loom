@@ -134,7 +134,7 @@ export function CliNode({ id, data, selected }) {
 
   return (
     <div className={`nd env env-cli${selected ? ' sel' : ''}`} data-status={busy ? 'running' : data.status || 'idle'}>
-      <NodeResizer isVisible={selected} minWidth={420} minHeight={280} lineClassName="rz-line" handleClassName="rz-hd" />
+      <NodeResizer isVisible={!!selected && !data.locked} minWidth={420} minHeight={280} lineClassName="rz-line" handleClassName="rz-hd" />
       <Port dir="in" id="prompt" type="text" top={44} />
       <Port dir="out" id="artifact" type="artifact" top={44} />
       <Head data={data} badge="CLI" isEntry={data.isEntry} />

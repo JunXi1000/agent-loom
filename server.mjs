@@ -126,7 +126,14 @@ const DEFAULTS = {
   }
 };
 
+// 每个类型都有一个起始尺寸。给了尺寸，节点才能被拖动改大小：
+// 大小写在 node.width/height 上，节点内部用 100% 撑满，CSS 不再钉死像素。
 const DEFAULT_SIZE = {
+  entry: { width: 244, height: 134 },
+  spec: { width: 252, height: 172 },
+  coordinator: { width: 232, height: 128 },
+  agent: { width: 252, height: 128 },
+  verify: { width: 254, height: 138 },
   browser: { width: 460, height: 320 },
   db: { width: 500, height: 360 },
   api: { width: 440, height: 320 },
@@ -1474,8 +1481,48 @@ const server = createServer(async (req, res) => {
     if (body.nodes) graph.nodes = body.nodes;
     if (body.edges) graph.edges = body.edges;
     if (body.entry) graph.entry = body.entry;
+    // 全量写回时最容易出的错：节点被删了，边还留着，图上就飘着指向空气的线。
+    // 这里统一收口——节点不存在，挂在上面的边一起走；入口没了就回落到第一个。
+    if (body.nodes) {
+      const alive = new Set(graph.nodes.map((n) => n.id));
+      const before = graph.edges.length;
+      graph.edges = graph.edges.filter((e) => alive.has(e.source) && alive.has(e.target));
+      if (!alive.has(graph.entry)) graph.entry = graph.nodes[0]?.id || null;
+      if (graph.edges.length !== before) {
+        console.log(`[graph] 清理 ${before - graph.edges.length} 条悬空连线`);
+      }
+    }
     await saveGraph();
     return json(res, { ok: true });
+  }
+
+  // 批量改：对齐、统一尺寸、批量锁、批量改配置都走这一个口子，只落一次盘
+  if (p === '/api/bulk' && req.method === 'POST') {
+    const body = await readBody(req);
+    const done = [];
+    for (const item of body.nodes || []) {
+      const node = nodeOf(item.id);
+      if (!node) continue;
+      if (item.position) {
+        node.position = { x: Math.round(item.position.x), y: Math.round(item.position.y) };
+      }
+      if (Number.isFinite(item.width)) node.width = Math.max(120, Math.round(item.width));
+      if (Number.isFinite(item.height)) node.height = Math.max(120, Math.round(item.height));
+      if (item.data) {
+        const d = { ...item.data };
+        for (const k of ['status', 'summary', 'verdict', 'depth']) delete d[k];
+        node.data = { ...node.data, ...d };
+      }
+      done.push(node.id);
+    }
+    for (const id of body.remove || []) {
+      graph.nodes = graph.nodes.filter((n) => n.id !== id);
+      graph.edges = graph.edges.filter((e) => e.source !== id && e.target !== id);
+      done.push(id);
+    }
+    if (graph.nodes.length && !nodeOf(graph.entry)) graph.entry = graph.nodes[0].id;
+    await saveGraph();
+    return json(res, { ok: true, changed: done });
   }
 
   if (p === '/api/connect' && req.method === 'POST') {

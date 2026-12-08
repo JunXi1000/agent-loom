@@ -1,5 +1,5 @@
 import { useContext } from 'react';
-import { Head, Foot, Port, NodeEdit } from './parts.jsx';
+import { Head, Foot, Port, Resizer, NodeEdit } from './parts.jsx';
 import { TOOLS } from '../lib/ports.js';
 
 export { NodeEdit };
@@ -8,6 +8,7 @@ export function EntryNode({ id, data, selected }) {
   const patch = useContext(NodeEdit);
   return (
     <div className={`nd nd-input${selected ? ' sel' : ''}`} data-status={data.status || 'idle'}>
+      <Resizer selected={selected} locked={data.locked} minWidth={200} minHeight={118} />
       <Port dir="out" id="prompt" type="text" top={72} />
       <Head data={data} badge="输入" isEntry={data.isEntry} />
       <textarea
@@ -26,6 +27,7 @@ export function SpecNode({ id, data, selected }) {
   const patch = useContext(NodeEdit);
   return (
     <div className={`nd nd-spec${selected ? ' sel' : ''}`} data-status={data.status || 'idle'}>
+      <Resizer selected={selected} locked={data.locked} minWidth={200} minHeight={140} />
       <Port dir="out" id="spec" type="spec" top={72} />
       <Head data={data} badge="只读" isEntry={data.isEntry} />
       <textarea
@@ -43,6 +45,7 @@ export function SpecNode({ id, data, selected }) {
 export function CoordinatorNode({ id, data, selected }) {
   return (
     <div className={`nd nd-orch${selected ? ' sel' : ''}`} data-status={data.status || 'idle'}>
+      <Resizer selected={selected} locked={data.locked} minWidth={196} minHeight={112} />
       <Port dir="in" id="prompt" type="text" top={72} />
       <Port dir="out" id="task1" type="text" top={62} />
       <Port dir="out" id="task2" type="text" top={96} />
@@ -68,6 +71,7 @@ export function CoordinatorNode({ id, data, selected }) {
 export function AgentNode({ id, data, selected }) {
   return (
     <div className={`nd nd-agent${selected ? ' sel' : ''}`} data-status={data.status || 'idle'}>
+      <Resizer selected={selected} locked={data.locked} minWidth={200} minHeight={112} />
       <Port dir="in" id="prompt" type="text" top={72} />
       <Port dir="in" id="spec" type="spec" top={102} />
       <Port dir="out" id="artifact" type="artifact" top={72} />
@@ -96,6 +100,7 @@ export function AgentNode({ id, data, selected }) {
 export function VerifyNode({ id, data, selected }) {
   return (
     <div className={`nd nd-verify${selected ? ' sel' : ''}`} data-status={data.status || 'idle'}>
+      <Resizer selected={selected} locked={data.locked} minWidth={204} minHeight={120} />
       <Port dir="in" id="artifact" type="artifact" top={52} />
       <Port dir="in" id="artifact2" type="artifact" top={78} />
       <Port dir="in" id="artifact3" type="artifact" top={104} />

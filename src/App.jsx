@@ -21,6 +21,7 @@ import Inspector from './panels/Inspector.jsx';
 import RunLog from './panels/RunLog.jsx';
 import Menu from './panels/Menu.jsx';
 import NodeSearch from './panels/NodeSearch.jsx';
+import Batch from './panels/Batch.jsx';
 import { PORTS, PORT_TYPES, checkConnection, portType } from './lib/ports.js';
 import { pairsBetween, bestPair, inPorts, outPorts } from './lib/link.js';
 
@@ -55,6 +56,20 @@ const edgeStyle = (type) => {
     className: `eg t-${type || 'none'}`,
     markerEnd: { type: MarkerType.ArrowClosed, width: 13, height: 13, color: `${c}cc` }
   };
+};
+
+// 与 server.mjs 的 DEFAULT_SIZE 一致：新节点没给尺寸时前端也用它兜底，
+// 保证每个节点都带 width/height——拖角改大小靠的就是这两个数
+const DEFAULT_DIM = {
+  entry: [244, 134],
+  spec: [252, 172],
+  coordinator: [232, 128],
+  agent: [252, 128],
+  verify: [254, 138],
+  browser: [460, 320],
+  db: [500, 360],
+  api: [440, 320],
+  cli: [560, 360]
 };
 
 const MINIMAP_COLOR = {
@@ -113,6 +128,7 @@ function Flow() {
   const [menu, setMenu] = useState(null);
   const [linking, setLinking] = useState(null); // 正在拖线：{ nodeId, id, type }
   const [search, setSearch] = useState(null); // 就地搜索：{ x, y, from }
+  const [selection, setSelection] = useState([]); // 多选（Alt 框选）的节点 id
   const hoverRef = useRef(null);
 
   const nodesRef = useRef(nodes);
@@ -133,13 +149,17 @@ function Flow() {
   useEffect(() => {
     (async () => {
       const data = await (await fetch('/api/graph')).json();
-      const ns = data.graph.nodes.map((n) => ({
-        id: n.id,
-        type: n.type,
-        position: n.position,
-        ...(n.width ? { width: n.width, height: n.height } : {}),
-        data: { ...n.data, status: 'idle' }
-      }));
+      const ns = data.graph.nodes.map((n) => {
+        const [w, h] = DEFAULT_DIM[n.type] || [240, 140];
+        return {
+          id: n.id,
+          type: n.type,
+          position: n.position,
+          width: Math.round(n.width || w),
+          height: Math.round(n.height || h),
+          data: { ...n.data, status: 'idle' }
+        };
+      });
       const es = data.graph.edges.map((e) => ({ ...e }));
       setNodes(ns);
       setEdges(es);
@@ -724,18 +744,88 @@ function Flow() {
     [flash]
   );
 
-  const disconnectAll = useCallback(
-    async (id) => {
-      const gone = edgesRef.current.filter((e) => e.source === id || e.target === id);
+  // 批量改动（对齐、统一尺寸、批量锁、批量配置）一次提交，只落一次盘
+  const bulk = useCallback(
+    async (updates, opts = {}) => {
+      const remove = opts.remove || [];
+      if (!updates.length && !remove.length) return false;
+      const res = await fetch('/api/bulk', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ nodes: updates, remove })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        flash(data.message || '批量修改没成功');
+        return false;
+      }
+      const byId = new Map(updates.map((u) => [u.id, u]));
+      setNodes((ns) =>
+        ns
+          .filter((n) => !remove.includes(n.id))
+          .map((n) => {
+            const u = byId.get(n.id);
+            if (!u) return n;
+            return {
+              ...n,
+              ...(u.position ? { position: u.position } : {}),
+              ...(Number.isFinite(u.width) ? { width: u.width } : {}),
+              ...(Number.isFinite(u.height) ? { height: u.height } : {}),
+              ...(u.data ? { data: { ...n.data, ...u.data } } : {})
+            };
+          })
+      );
+      if (remove.length) {
+        setEdges((es) => es.filter((e) => !remove.includes(e.source) && !remove.includes(e.target)));
+        setSelectedId(null);
+        setSelection([]);
+        await refreshEntry();
+      }
+      return true;
+    },
+    [flash, refreshEntry]
+  );
+
+  // 固定 = 钉住位置和尺寸。锁住之后拖不动、也拉不动角。
+  const toggleLock = useCallback(
+    (targets, locked) => {
+      const list = (Array.isArray(targets) ? targets : [targets]).filter(Boolean);
+      if (!list.length) return;
+      bulk(list.map((n) => ({ id: n.id, data: { locked } })));
+      flash(locked ? `已固定 ${list.length} 个节点，拖不动了` : `已解除固定（${list.length} 个）`);
+    },
+    [bulk, flash]
+  );
+
+  const cutEdgesOf = useCallback(
+    async (ids) => {
+      const list = Array.isArray(ids) ? ids : [ids];
+      const gone = edgesRef.current.filter((e) => list.includes(e.source) || list.includes(e.target));
       if (!gone.length) {
-        flash('这个节点没有连线');
+        flash(list.length > 1 ? '这些节点没有连线' : '这个节点没有连线');
         return;
       }
       await Promise.all(gone.map((e) => fetch(`/api/edge?id=${e.id}`, { method: 'DELETE' })));
-      setEdges((es) => es.filter((e) => e.source !== id && e.target !== id));
+      setEdges((es) => es.filter((e) => !list.includes(e.source) && !list.includes(e.target)));
       flash(`断开 ${gone.length} 条连线`);
     },
     [flash]
+  );
+
+  const disconnectAll = useCallback((id) => cutEdgesOf([id]), [cutEdgesOf]);
+
+  // 点批量面板里的节点名，把视野挪过去
+  const focusNode = useCallback(
+    (id) => {
+      const n = nodesRef.current.find((x) => x.id === id);
+      if (!n) return;
+      const [dw, dh] = DEFAULT_DIM[n.type] || [240, 140];
+      rf.setCenter(n.position.x + (n.width || dw) / 2, n.position.y + (n.height || dh) / 2, {
+        zoom: 0.9,
+        duration: 320
+      });
+    },
+    [rf]
   );
 
   const renameNode = useCallback(
@@ -764,6 +854,11 @@ function Flow() {
         { label: '重命名', rename: true, hint: 'Enter' },
         { label: '复制节点', hint: '带配置', onClick: () => duplicateNode(node) },
         {
+          label: node.data?.locked ? '解除固定' : '固定位置与尺寸',
+          hint: node.data?.locked ? '可再拖' : '拖不动',
+          onClick: () => toggleLock(node, !node.data?.locked)
+        },
+        {
           label: '连接到…',
           hint: outPorts(node).length ? '选目标' : '没有出口',
           disabled: !outPorts(node).length,
@@ -775,7 +870,37 @@ function Flow() {
         { label: '删除节点', danger: true, hint: 'Delete', onClick: () => removeNode(node.id) }
       ]
     }),
-    [disconnectAll, duplicateNode, entryId, openLinkPicker, removeNode, renameNode, run, setEntry]
+    [disconnectAll, duplicateNode, entryId, openLinkPicker, removeNode, renameNode, run, setEntry, toggleLock]
+  );
+
+  // 已经框选了多个，又右键其中一个：给的是「对这一批」的动作，而不是单个节点
+  const buildBatchMenu = useCallback(
+    (x, y) => {
+      const picked = nodesRef.current.filter((n) => selection.includes(n.id));
+      const allLocked = picked.length > 0 && picked.every((n) => n.data?.locked);
+      return {
+        x,
+        y,
+        title: `已选 ${picked.length} 个节点`,
+        items: [
+          { label: '批量面板里对齐 / 统一尺寸', hint: '右侧', onClick: () => setMenu(null) },
+          '-',
+          {
+            label: allLocked ? '全部解除固定' : '全部固定位置',
+            onClick: () => toggleLock(picked, !allLocked)
+          },
+          { label: '断开这些节点的所有连线', onClick: () => cutEdgesOf(selection) },
+          '-',
+          {
+            label: `删除这 ${picked.length} 个节点`,
+            danger: true,
+            hint: '含连线',
+            onClick: () => bulk([], { remove: selection })
+          }
+        ]
+      };
+    },
+    [bulk, cutEdgesOf, selection, toggleLock]
   );
 
   const nodeMenu = useCallback(
@@ -783,9 +908,10 @@ function Flow() {
       if (isEditable(evt.target)) return;
       evt.preventDefault();
       setSelectedId(node.id);
-      setMenu(buildNodeMenu(node, evt.clientX, evt.clientY));
+      const multi = selection.length > 1 && selection.includes(node.id);
+      setMenu(multi ? buildBatchMenu(evt.clientX, evt.clientY) : buildNodeMenu(node, evt.clientX, evt.clientY));
     },
-    [buildNodeMenu]
+    [buildBatchMenu, buildNodeMenu, selection]
   );
 
   const buildPaneMenu = useCallback(
@@ -881,6 +1007,24 @@ function Flow() {
     return edges.map((e) => ({ ...e, ...edgeStyle(portType(kinds.get(e.source), e.sourceHandle, 'out')) }));
   }, [edges, typeSig]);
 
+  // 锁定的节点交给 React Flow 去挡：draggable=false 比在事件里拦截更干净
+  const flowNodes = useMemo(
+    () => nodes.map((n) => (n.data?.locked ? { ...n, draggable: false } : n)),
+    [nodes]
+  );
+
+  const onSelectionChange = useCallback(({ nodes: picked }) => {
+    const ids = picked.map((n) => n.id);
+    setSelection((prev) =>
+      prev.length === ids.length && ids.every((id) => prev.includes(id)) ? prev : ids
+    );
+  }, []);
+
+  const pickedNodes = useMemo(
+    () => nodes.filter((n) => selection.includes(n.id)),
+    [nodes, selection]
+  );
+
   const linkCount = edges.length;
 
   return (
@@ -920,9 +1064,14 @@ function Flow() {
         </header>
 
         <div className="main">
-          <div className="flow" ref={flowRef} data-running={running ? '1' : '0'}>
+          <div
+            className="flow"
+            ref={flowRef}
+            data-running={running ? '1' : '0'}
+            data-multi={pickedNodes.length > 1 ? '1' : '0'}
+          >
             <ReactFlow
-              nodes={nodes}
+              nodes={flowNodes}
               edges={drawnEdges}
               nodeTypes={ALL_NODE_TYPES}
               onNodesChange={(changes) => {
@@ -937,11 +1086,15 @@ function Flow() {
                 }
                 if (changes.some((c) => c.type === 'remove')) {
                   window.setTimeout(() => persistLayout(nodesRef.current), 120);
+                  // 删掉的可能正是入口，服务端回落之后前端要跟上
+                  window.setTimeout(() => refreshEntry(), 260);
                 }
               }}
               onNodeDragStop={(_, node) => {
                 persistLayout(nodesRef.current.map((n) => (n.id === node.id ? { ...n, position: node.position } : n)));
               }}
+              selectionKeyCode="Alt"
+              onSelectionChange={onSelectionChange}
               onEdgesChange={(changes) => {
                 setEdges((es) => applyEdgeChanges(changes, es));
               }}
@@ -986,19 +1139,30 @@ function Flow() {
                       </span>
                     ))}
                   </div>
+                  <div className="lg-tip">Alt + 拖动框选一批节点，右侧换成批量编辑</div>
                 </div>
               </Panel>
             </ReactFlow>
           </div>
 
-          <Inspector
-            node={selected}
-            onPatch={patch}
-            onSetEntry={setEntry}
-            isEntry={selected?.id === entryId}
-            artifact={selected ? artifacts[selected.id] : null}
-            runStep={selected ? steps[selected.id] : null}
-          />
+          {pickedNodes.length > 1 ? (
+            <Batch
+              nodes={pickedNodes}
+              onBulk={bulk}
+              onLock={toggleLock}
+              onCut={cutEdgesOf}
+              onFocus={focusNode}
+            />
+          ) : (
+            <Inspector
+              node={selected}
+              onPatch={patch}
+              onSetEntry={setEntry}
+              isEntry={selected?.id === entryId}
+              artifact={selected ? artifacts[selected.id] : null}
+              runStep={selected ? steps[selected.id] : null}
+            />
+          )}
         </div>
 
         <RunLog logs={logs} collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />

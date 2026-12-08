@@ -10,10 +10,10 @@ function Abs(u) {
   return /^https?:\/\//i.test(t) ? t : `http://${t}`;
 }
 
-function Resizer({ selected, minWidth = 340, minHeight = 230 }) {
+function Resizer({ selected, locked, minWidth = 340, minHeight = 230 }) {
   return (
     <NodeResizer
-      isVisible={selected}
+      isVisible={!!selected && !locked}
       minWidth={minWidth}
       minHeight={minHeight}
       lineClassName="rz-line"
@@ -63,7 +63,7 @@ export function BrowserNode({ id, data, selected }) {
 
   return (
     <div className={`nd env env-browser${selected ? ' sel' : ''}`} data-status={data.status || 'idle'}>
-      <Resizer selected={selected} minWidth={360} minHeight={260} />
+      <Resizer selected={selected} locked={data.locked} minWidth={360} minHeight={260} />
       <Port dir="out" id="artifact" type="artifact" top={44} />
       <Head data={data} badge="页面" isEntry={data.isEntry} />
       <div className="env-bar">
@@ -147,7 +147,7 @@ export function DbNode({ id, data, selected }) {
 
   return (
     <div className={`nd env env-db${selected ? ' sel' : ''}`} data-status={data.status || 'idle'}>
-      <Resizer selected={selected} minWidth={380} minHeight={300} />
+      <Resizer selected={selected} locked={data.locked} minWidth={380} minHeight={300} />
       <Port dir="out" id="artifact" type="artifact" top={44} />
       <Head data={data} badge="只读库" isEntry={data.isEntry} />
       <div className="env-bar">
@@ -278,7 +278,7 @@ export function ApiNode({ id, data, selected }) {
 
   return (
     <div className={`nd env env-api${selected ? ' sel' : ''}`} data-status={data.status || 'idle'}>
-      <Resizer selected={selected} minWidth={360} minHeight={260} />
+      <Resizer selected={selected} locked={data.locked} minWidth={360} minHeight={260} />
       <Port dir="out" id="artifact" type="artifact" top={44} />
       <Head data={data} badge="接口" isEntry={data.isEntry} />
       <div className="env-bar">
